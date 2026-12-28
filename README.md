@@ -1,26 +1,66 @@
 # ce-net-blood-core (`ce_net_core`)
 
-Globally reusable, C-ABI FFI-ready native Blood `v0.0.23` core primitives for `ce-net` (`caps: []` — zero host capabilities required, pure & deterministic).
+Pure, fail-closed, C-ABI FFI-ready Blood `v0.0.23` core primitives for `ce://` routing, Ed25519 capability chains, Capability Graph trust, and AI delegation governance (`caps: []`).
 
-## Modules
+## Architecture Overview
 
-- `src/uri.blood` (`ce_net_core.uri`): Native `ce://` URI parser and canonicalizer supporting `ce://cell/<api>/<op>`, `ce://site/<slug>[/<path>]`, `ce://files/<path>`, `ce://repo/<name>[/<path>]`, and `ce://<app>[/<path>]`, with strict scheme/host validation and path-traversal rejection.
-- `src/cap.blood` (`ce_net_core.cap`): Native Ed25519 capability token envelope (`CapToken`, `@derive(std.Json)`), structured scope matching (`net.scale:*`, `host.room:read`, `*:*`), fail-closed expiry/validity checks, parent->child attenuation verification, and multi-hop chain + revocation verification (`verify_chain`, `verify_chain_strict`, `is_revoked`).
-- `src/router.blood` (`ce_net_core.router`): Native global `ce://` mesh router (`resolve_route`, `route_kind_code`) supporting `ce://market` (global + local mesh), `ce://cell/<api>/<op>`, `ce://site/<slug>`, `ce://files/<path>`, `ce://repo/<name>`, and `ce://<app>`, with fail-closed rejection of unsafe/unknown schemes and missing mesh peers.
-- `src/wire.blood` (`ce_net_core.wire`): Typed `ce-net` cell call wire envelopes (`CellCallReq`, `CellCallResp`, `CellError`) and scoped `state.store` record envelope (`StateRecord`) with `@derive(std.Json)` encoding/decoding and strict invariant validation.
-- `src/ffi.blood` (`ce_net_core.ffi`): C-ABI exports (`cenet_is_valid_ce_uri`, `cenet_scope_allows`, `cenet_route_kind`) for staticlib/cdylib linking from Rust or C (`package.blood`: `ffi: Ffi { symbols: ["cenet_*"] }`).
-- `src/tests.blood` (`ce_net_core.tests`): Unit tests covering URI parsing/canonicalization/rejection, capability authorization/attenuation/multi-hop chains/revocation, mesh router resolution, JSON wire round-trips, and C-ABI FFI exports.
+`ce_net_core` is the zero-capability (`caps: []`) kernel shared across CE-Net services, browsers, and mesh nodes. Every operation is deterministic, side-effect free, and fail-closed:
 
-## Rust FFI Bindings
+- **Addressing & Routing (`uri`, `router`)**: Parses and canonicalizes `ce://` URIs and resolves mesh vs. global `market.ce-net.com` routes while rejecting traversal and spoofed hosts.
+- **Capabilities & Governance (`cap`, `governor`)**: Verifies Ed25519 capability envelopes, multi-hop attenuation chains, revocations, `TrustedBossCeo`-only delegation, worker sandboxing, and personal-signature locks.
+- **Integrity, Graph & Trust (`integrity`, `graph`, `trust`)**: Validates BLAKE3/SHA-256 content receipts, replay nonces, acyclic Capability Graph dependencies, and peer-reviewed `TrustTier` promotion (blocking self-review).
+- **Wire & FFI (`wire`, `ffi`)**: Encodes/decodes typed JSON cell envelopes and exports C-ABI `cenet_*` symbols for Rust and C hosts.
 
-Drop-in Rust bindings matching `dungeon-blood-kernel`:
-- `bindings/ce_net_core.rs`: Safe Rust wrappers (`is_valid_ce_uri`, `scope_allows`, `route_kind`, `RouteKind`, `last_trap_code`) over `libce_net_core.a`.
-- `bindings/build_rs_snippet.rs`: Drop-in `build.rs` supporting prebuilt `CE_NET_CORE_LIB_DIR` or on-demand `blood build ce_net_core --release --opt 3 --emit staticlib`.
-
-## Verify
+## Quickstart
 
 ```sh
 blood test --engine vm
-blood check
-blood lint
 ```
+
+Run the full local verification suite:
+
+```sh
+blood test --engine vm && blood check && blood lint
+```
+
+## Modules
+
+| Module | Key Types & Functions | Responsibility |
+| --- | --- | --- |
+| `src/uri.blood` | `parse_ce_uri`, `canonicalize_ce_uri` | Strict `ce://` URI parser & canonicalizer with traversal rejection |
+| `src/cap.blood` | `CapToken`, `scope_matches`, `verify_attenuation`, `verify_chain`, `verify_chain_strict`, `is_revoked` | Capability scopes, expiry, multi-hop attenuation, constant-time hex & revocation |
+| `src/router.blood` | `RouteKind`, `RouteDecision`, `resolve_route`, `route_kind_code` | Global + local mesh `ce://` router with strict host validation |
+| `src/integrity.blood` | `ContentReceipt`, `ReplayCheck`, `verify_content_receipt`, `is_fresh_request` | Content-addressed digest receipts & replay-nonce freshness (`MAX_FUTURE_SKEW_S`) |
+| `src/graph.blood` | `CapNode`, `CapEdge`, `find_dependencies`, `has_cycle`, `find_providers` | Directed Capability Graph, Kahn's cycle detection & trust-ranked provider lookup |
+| `src/trust.blood` | `TrustTier`, `ReviewAttestation`, `Contribution`, `evaluate_trust`, `can_auto_execute` | Open contribution trust ladder (`Unverified`..`Root`) blocking self-review |
+| `src/governor.blood` | `AgentRole`, `IsolationProfile`, `DelegationRequest`, `is_personal_lock_scope`, `authorize_delegation` | Fail-closed Boss/CEO capability governor & AI isolation enforcer |
+| `src/wire.blood` | `CellCallReq`, `CellCallResp`, `CellError`, `StateRecord` | Typed `@derive(std.Json)` cell wire & `state.store` envelopes with key-traversal guard |
+| `src/ffi.blood` | `cenet_is_valid_ce_uri`, `cenet_scope_allows`, `cenet_route_kind` | C-ABI `@export` surface (`ffi: Ffi { symbols: ["cenet_*"] }`) |
+| `src/tests.blood` | 30 VM unit & adversarial tests | Full regression suite covering every module & security boundary |
+
+## FFI & Integration Guide
+
+### Build Static Library & C Header
+
+```sh
+blood build ce_net_core --release --opt 3 \
+  --emit staticlib --emit-header include/ce_net_core.h \
+  -o dist/libce_net_core.a
+```
+
+### Rust Integration
+
+Drop-in Rust bindings live in `bindings/`:
+
+- **`bindings/ce_net_core.rs`**: Safe Rust wrappers (`is_valid_ce_uri`, `scope_allows`, `route_kind`, `RouteKind`, `last_trap_code`) over `libce_net_core.a`.
+- **`bindings/build_rs_snippet.rs`**: Drop-in `build.rs` supporting prebuilt `CE_NET_CORE_LIB_DIR` or on-demand `blood build ce_net_core --release --opt 3 --emit staticlib`.
+
+### Blood Package Integration
+
+Pure Blood cells can depend on `ce_net_core` directly as a `Dep` in `package.blood` with zero FFI overhead.
+
+## Contributing & License
+
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for Blood `0.0.23` setup, PR checks, and publishing to the CE-Net Capability Graph via `ce-market-cli contribute`.
+- See [CHANGELOG.md](CHANGELOG.md) for release and security hardening history.
+- Licensed under the [MIT License](LICENSE).
