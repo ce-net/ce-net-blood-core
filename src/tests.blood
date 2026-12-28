@@ -587,3 +587,158 @@ test "ffi exports validate uris, check scopes, classify routes, and reject inval
     assert ce_net_core.ffi.cenet_scope_allows(bad_utf8, r_dep) == 0u8
     assert ce_net_core.ffi.cenet_scope_allows(g_wild, bad_utf8) == 0u8
 }
+
+// === Content-addressed integrity & replay protection tests ===
+
+priv fn digest_ok_blake3() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn digest_ok_upper() -> str {
+    "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+}
+
+priv fn digest_other() -> str {
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+}
+
+test "integrity verifies valid content receipts and JSON round-trips" {
+    let r_blake3 = ce_net_core.integrity.ContentReceipt {
+        ce_uri: "ce://site/twinton/index.html"
+        digest_kind: .Blake3
+        digest_hex: digest_ok_blake3()
+        size_bytes: 4096
+        issuer_pk_hex: pk_a()
+        issued_at_s: 1_700_000_000
+    }
+
+    // Exact match within max_age_s (including boundary: age == 0 and age == max_age_s)
+    assert ce_net_core.integrity.verify_content_receipt(r_blake3, digest_ok_blake3(), 4096, 300, 1_700_000_000)
+    assert ce_net_core.integrity.verify_content_receipt(r_blake3, digest_ok_blake3(), 4096, 300, 1_700_000_120)
+    assert ce_net_core.integrity.verify_content_receipt(r_blake3, digest_ok_blake3(), 4096, 300, 1_700_000_300)
+
+    // Case-insensitive hex digest equivalence
+    assert ce_net_core.integrity.verify_content_receipt(r_blake3, digest_ok_upper(), 4096, 300, 1_700_000_050)
+
+    // Sha256 digest kind and JSON serialization round-trip
+    let r_sha = ce_net_core.integrity.ContentReceipt {
+        ce_uri: "ce://files/Agent-Results/All-Work-Status.html"
+        digest_kind: .Sha256
+        digest_hex: digest_other()
+        size_bytes: 128_000
+        issuer_pk_hex: pk_b()
+        issued_at_s: 1_700_000_500
+    }
+    let encoded = std.json.encode(r_sha)
+    let decoded = std.json.decode<ce_net_core.integrity.ContentReceipt>(encoded)?
+    assert decoded == r_sha
+    assert ce_net_core.integrity.verify_content_receipt(decoded, digest_other(), 128_000, 600, 1_700_000_900)
+}
+
+test "integrity fails closed on mismatched digest, size, expired, future, bad hex, or bad uri" {
+    let base = ce_net_core.integrity.ContentReceipt {
+        ce_uri: "ce://site/twinton/app.wasm"
+        digest_kind: .Blake3
+        digest_hex: digest_ok_blake3()
+        size_bytes: 2048
+        issuer_pk_hex: pk_a()
+        issued_at_s: 1000
+    }
+
+    // Digest mismatch
+    assert !ce_net_core.integrity.verify_content_receipt(base, digest_other(), 2048, 300, 1100)
+
+    // Size mismatch
+    assert !ce_net_core.integrity.verify_content_receipt(base, digest_ok_blake3(), 2049, 300, 1100)
+    assert !ce_net_core.integrity.verify_content_receipt(base, digest_ok_blake3(), 0, 300, 1100)
+
+    // Expired receipt (age > max_age_s)
+    assert !ce_net_core.integrity.verify_content_receipt(base, digest_ok_blake3(), 2048, 300, 1301)
+
+    // Future issuance timestamp (now_s < issued_at_s)
+    assert !ce_net_core.integrity.verify_content_receipt(base, digest_ok_blake3(), 2048, 300, 999)
+
+    // Bad actual digest hex (wrong length or non-hex chars)
+    assert !ce_net_core.integrity.verify_content_receipt(base, "deadbeef", 2048, 300, 1100)
+    assert !ce_net_core.integrity.verify_content_receipt(
+        base,
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        2048,
+        300,
+        1100,
+    )
+
+    // Bad receipt digest hex (length != 64)
+    let bad_hex_receipt = ce_net_core.integrity.ContentReceipt {
+        ce_uri: "ce://site/twinton/app.wasm"
+        digest_kind: .Sha256
+        digest_hex: "0123456789abcdef"
+        size_bytes: 2048
+        issuer_pk_hex: pk_a()
+        issued_at_s: 1000
+    }
+    assert !ce_net_core.integrity.verify_content_receipt(bad_hex_receipt, "0123456789abcdef", 2048, 300, 1100)
+
+    // Bad issuer_pk_hex
+    let bad_pk_receipt = ce_net_core.integrity.ContentReceipt {
+        ce_uri: "ce://site/twinton/app.wasm"
+        digest_kind: .Blake3
+        digest_hex: digest_ok_blake3()
+        size_bytes: 2048
+        issuer_pk_hex: "not-a-valid-ed25519-key"
+        issued_at_s: 1000
+    }
+    assert !ce_net_core.integrity.verify_content_receipt(bad_pk_receipt, digest_ok_blake3(), 2048, 300, 1100)
+
+    // Non-ce:// URI rejected fail-closed
+    let https_receipt = ce_net_core.integrity.ContentReceipt {
+        ce_uri: "https://evil.example/app.wasm"
+        digest_kind: .Blake3
+        digest_hex: digest_ok_blake3()
+        size_bytes: 2048
+        issuer_pk_hex: pk_a()
+        issued_at_s: 1000
+    }
+    assert !ce_net_core.integrity.verify_content_receipt(https_receipt, digest_ok_blake3(), 2048, 300, 1100)
+}
+
+test "integrity replay protection accepts fresh nonces and rejects replayed, stale, skewed, and empty nonces" {
+    let seen: Vec<str> = ["nonce-001", "nonce-002", "nonce-003"]
+
+    // Fresh nonce at exact now_s, within past window_s, and within <=60s future skew
+    assert ce_net_core.integrity.is_fresh_request("nonce-004", seen, 5000, 5000, 300)
+    assert ce_net_core.integrity.is_fresh_request("nonce-005", seen, 4700, 5000, 300)
+    assert ce_net_core.integrity.is_fresh_request("nonce-006", seen, 5060, 5000, 300)
+
+    // ReplayCheck struct helper
+    let rc_ok = ce_net_core.integrity.ReplayCheck {
+        nonce: "nonce-fresh-struct"
+        seen_nonces: ["nonce-a", "nonce-b"]
+        sent_at_s: 4950
+        now_s: 5000
+        window_s: 300
+    }
+    assert rc_ok.is_fresh()
+
+    // Duplicate (replayed) nonce rejected
+    assert !ce_net_core.integrity.is_fresh_request("nonce-002", seen, 5000, 5000, 300)
+
+    let rc_dup = ce_net_core.integrity.ReplayCheck {
+        nonce: "nonce-b"
+        seen_nonces: ["nonce-a", "nonce-b"]
+        sent_at_s: 5000
+        now_s: 5000
+        window_s: 300
+    }
+    assert !rc_dup.is_fresh()
+
+    // Empty and whitespace-only nonces rejected
+    assert !ce_net_core.integrity.is_fresh_request("", seen, 5000, 5000, 300)
+    assert !ce_net_core.integrity.is_fresh_request("   \t\n ", seen, 5000, 5000, 300)
+
+    // Stale request (older than window_s) rejected
+    assert !ce_net_core.integrity.is_fresh_request("nonce-stale", seen, 4699, 5000, 300)
+
+    // Excessive future clock skew (>60s) rejected
+    assert !ce_net_core.integrity.is_fresh_request("nonce-future", seen, 5061, 5000, 300)
+}
