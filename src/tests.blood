@@ -1276,3 +1276,273 @@ test "graph and trust types round-trip through std.json" {
         .Err(_) => assert false
     }
 }
+
+priv fn strict_worker_isolation() -> ce_net_core.governor.IsolationProfile {
+    ce_net_core.governor.IsolationProfile {
+        sandboxed: true
+        fs_root_scoped: true
+        network_restricted: true
+        raw_host_shell: false
+    }
+}
+
+test "governor allows TrustedBossCeo to delegate narrow scope to sandboxed IsolatedWorker" {
+    let req = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 3600
+        has_owner_personal_sig: false
+    }
+    let res = try ce_net_core.governor.authorize_delegation(req, 7200)
+    assert res == .Ok(true)
+}
+
+test "governor denies IsolatedWorker and UntrustedExternal from minting tokens" {
+    let worker_req = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .IsolatedWorker
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(worker_req, 3600)) == .Err(.WorkerCannotMint)
+
+    let ext_req = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .UntrustedExternal
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(ext_req, 3600)) == .Err(.WorkerCannotMint)
+}
+
+test "governor denies unsandboxed, unscoped, or raw-shell IsolatedWorker" {
+    let unsandboxed = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: ce_net_core.governor.IsolationProfile {
+            sandboxed: false
+            fs_root_scoped: true
+            network_restricted: true
+            raw_host_shell: false
+        }
+        scope: "build:run"
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(unsandboxed, 3600)) == .Err(.UnsandboxedWorkerDenied)
+
+    let unscoped_fs = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: ce_net_core.governor.IsolationProfile {
+            sandboxed: true
+            fs_root_scoped: false
+            network_restricted: true
+            raw_host_shell: false
+        }
+        scope: "build:run"
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(unscoped_fs, 3600)) == .Err(.UnsandboxedWorkerDenied)
+
+    let raw_shell = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: ce_net_core.governor.IsolationProfile {
+            sandboxed: true
+            fs_root_scoped: true
+            network_restricted: true
+            raw_host_shell: true
+        }
+        scope: "build:run"
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(raw_shell, 3600)) == .Err(.UnsandboxedWorkerDenied)
+}
+
+test "governor enforces personal signature lock scopes for TrustedBossCeo vs OwnerRoot" {
+    assert ce_net_core.governor.is_personal_lock_scope("money:payout")
+    assert ce_net_core.governor.is_personal_lock_scope("legal:contract")
+    assert ce_net_core.governor.is_personal_lock_scope("data:delete_permanent")
+    assert ce_net_core.governor.is_personal_lock_scope("comms:external_send")
+    assert ce_net_core.governor.is_personal_lock_scope("*:*")
+    assert ce_net_core.governor.is_personal_lock_scope("*")
+    assert !ce_net_core.governor.is_personal_lock_scope("repo:read")
+
+    // TrustedBossCeo cannot bypass money:payout even if has_owner_personal_sig is forged true
+    let ceo_payout = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "money:payout"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(ceo_payout, 3600)) == .Err(.PersonalSignatureRequired)
+
+    let ceo_payout_forged_sig = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "money:payout"
+        ttl_s: 600
+        has_owner_personal_sig: true
+    }
+    assert (try ce_net_core.governor.authorize_delegation(ceo_payout_forged_sig, 3600)) == .Err(.PersonalSignatureRequired)
+
+    // OwnerRoot without personal sig is also denied
+    let root_no_sig = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .OwnerRoot
+        issuer_owner_id: "owner.leif"
+        target_role: .TrustedBossCeo
+        target_isolation: strict_worker_isolation()
+        scope: "money:payout"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(root_no_sig, 3600)) == .Err(.PersonalSignatureRequired)
+
+    // OwnerRoot WITH personal sig approves money:payout
+    let root_with_sig = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .OwnerRoot
+        issuer_owner_id: "owner.leif"
+        target_role: .TrustedBossCeo
+        target_isolation: strict_worker_isolation()
+        scope: "money:payout"
+        ttl_s: 600
+        has_owner_personal_sig: true
+    }
+    assert (try ce_net_core.governor.authorize_delegation(root_with_sig, 3600)) == .Ok(true)
+}
+
+test "governor enforces cross-owner isolation, TTL bounds, and scope syntax" {
+    // Cross-owner mismatch
+    let cross_owner = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .OwnerRoot
+        issuer_owner_id: "owner.mallory"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 300
+        has_owner_personal_sig: true
+    }
+    assert (try ce_net_core.governor.authorize_delegation(cross_owner, 3600)) == .Err(.CrossOwnerDenied)
+
+    // Empty owner_id
+    let empty_owner = ce_net_core.governor.DelegationRequest {
+        owner_id: ""
+        issuer_role: .OwnerRoot
+        issuer_owner_id: ""
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 300
+        has_owner_personal_sig: true
+    }
+    assert (try ce_net_core.governor.authorize_delegation(empty_owner, 3600)) == .Err(.CrossOwnerDenied)
+
+    // Excessive worker TTL and zero TTL
+    let excessive_ttl = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 7201
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(excessive_ttl, 7200)) == .Err(.ExcessiveTtl)
+
+    let zero_ttl = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .OwnerRoot
+        issuer_owner_id: "owner.leif"
+        target_role: .TrustedBossCeo
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 0
+        has_owner_personal_sig: true
+    }
+    assert (try ce_net_core.governor.authorize_delegation(zero_ttl, 7200)) == .Err(.ExcessiveTtl)
+
+    // Invalid scopes: empty, no colon, whitespace
+    let empty_scope = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: ""
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(empty_scope, 3600)) == .Err(.InvalidScope)
+
+    let nocolon_scope = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "reporead"
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(nocolon_scope, 3600)) == .Err(.InvalidScope)
+
+    let whitespace_scope = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read write"
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(whitespace_scope, 3600)) == .Err(.InvalidScope)
+}
+
+test "governor types round-trip through std.json" {
+    let req = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 1800
+        has_owner_personal_sig: false
+    }
+    let encoded = std.json.encode(req)
+    let decoded = try std.json.decode<ce_net_core.governor.DelegationRequest>(encoded)
+    assert decoded == .Ok(req)
+}

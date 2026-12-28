@@ -1,0 +1,129 @@
+namespace ce_net_core.governor
+
+/// Role of an agent or principal participating in CE-Net capability delegation.
+@derive(Copy, Eq, std.Json)
+pub enum AgentRole {
+    OwnerRoot
+    TrustedBossCeo
+    IsolatedWorker
+    UntrustedExternal
+}
+
+/// Isolation and sandboxing guarantees attested for a delegation target.
+@derive(Copy, Eq, std.Json)
+pub struct IsolationProfile {
+    pub sandboxed: bool
+    pub fs_root_scoped: bool
+    pub network_restricted: bool
+    pub raw_host_shell: bool
+}
+
+/// Request to mint or delegate a capability scope from an issuer to a target agent.
+@derive(Eq, std.Json)
+pub struct DelegationRequest {
+    pub owner_id: str
+    pub issuer_role: AgentRole
+    pub issuer_owner_id: str
+    pub target_role: AgentRole
+    pub target_isolation: IsolationProfile
+    pub scope: str
+    pub ttl_s: u64
+    pub has_owner_personal_sig: bool
+}
+
+/// Fail-closed authorization errors returned by the capability governor.
+@derive(Copy, Eq)
+pub enum GovError {
+    WorkerCannotMint
+    CrossOwnerDenied
+    UnsandboxedWorkerDenied
+    PersonalSignatureRequired
+    ExcessiveTtl
+    InvalidScope
+}
+
+/// Returns true iff `scope` is one of the owner's personal-signature lock scopes
+/// (`money:payout`, `legal:contract`, `data:delete_permanent`, `comms:external_send`)
+/// or a wildcard scope (`*:*`, `*`, or domain wildcards covering those locks).
+pub fn is_personal_lock_scope(scope: str) -> bool {
+    scope == "money:payout"
+        || scope == "legal:contract"
+        || scope == "data:delete_permanent"
+        || scope == "comms:external_send"
+        || scope == "*:*"
+        || scope == "*"
+        || scope == "money:*"
+        || scope == "legal:*"
+        || scope == "data:*"
+        || scope == "comms:*"
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+priv fn is_valid_gov_scope(scope: str) -> bool {
+    if scope.is_empty() {
+        return false
+    }
+    if scope.starts_with(":") || scope.ends_with(":") {
+        return false
+    }
+    let has_colon = false
+    for i in 0..scope.len() {
+        let b = scope.byte(i)
+        if is_ascii_whitespace(b) {
+            return false
+        }
+        if b == 58 {
+            has_colon = true
+        }
+    }
+    has_colon
+}
+
+/// Fail-closed authorization gate for capability delegation under the Boss/CEO Governor.
+///
+/// Enforces:
+/// 1. Owner boundary isolation (`owner_id` non-empty and `issuer_owner_id == owner_id`).
+/// 2. Only `OwnerRoot` or `TrustedBossCeo` may mint/delegate capabilities.
+/// 3. `IsolatedWorker` targets must be sandboxed, fs-root-scoped, and have no raw host shell.
+/// 4. Personal-signature lock scopes require `OwnerRoot` with `has_owner_personal_sig == true`.
+/// 5. Positive TTL, bounded by `max_worker_ttl_s` for `IsolatedWorker` targets.
+/// 6. Non-empty, whitespace-free `domain:action` scope containing `:`.
+pub fn authorize_delegation(req: DelegationRequest, max_worker_ttl_s: u64) -> bool fails { GovError } {
+    if req.owner_id.trim().is_empty() || req.issuer_owner_id != req.owner_id {
+        fail .CrossOwnerDenied
+    }
+
+    match req.issuer_role {
+        .OwnerRoot => ()
+        .TrustedBossCeo => ()
+        _ => fail .WorkerCannotMint
+    }
+
+    if req.target_role == .IsolatedWorker {
+        if !req.target_isolation.sandboxed
+            || !req.target_isolation.fs_root_scoped
+            || req.target_isolation.raw_host_shell
+        {
+            fail .UnsandboxedWorkerDenied
+        }
+    }
+
+    if is_personal_lock_scope(req.scope) {
+        if !(req.issuer_role == .OwnerRoot && req.has_owner_personal_sig) {
+            fail .PersonalSignatureRequired
+        }
+    }
+
+    if req.ttl_s == 0 || (req.target_role == .IsolatedWorker && req.ttl_s > max_worker_ttl_s) {
+        fail .ExcessiveTtl
+    }
+
+    if !is_valid_gov_scope(req.scope) {
+        fail .InvalidScope
+    }
+
+    true
+}
