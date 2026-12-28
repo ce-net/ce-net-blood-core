@@ -1,0 +1,284 @@
+namespace ce_net_core.cap
+
+/// Errors returned during capability validation, authorization, or attenuation checks.
+@derive(Copy, Eq)
+pub enum CapError {
+    InvalidKey
+    InvalidSignature
+    EmptyTokenId
+    EmptyScopes
+    InvalidScope
+    InvalidValidityWindow
+    NotYetValid
+    Expired
+    ScopeDenied
+    AttenuationChainMismatch
+    AttenuationIssuerMismatch
+    AttenuationExpiryEscalation
+    AttenuationScopeEscalation
+    EmptyChain
+    Revoked
+    DuplicateTokenId
+}
+
+/// Native ce-net Ed25519 capability token envelope.
+@derive(Eq, std.Json)
+pub struct CapToken {
+    pub token_id: str
+    pub issuer_pk_hex: str
+    pub subject_pk_hex: str
+    pub scopes: Vec<str>
+    pub issued_at_s: u64
+    pub expires_at_s: u64
+    pub parent_id: str
+    pub sig_hex: str
+}
+
+/// Returns true iff `s` has exact length `expected_len` and contains only ASCII hex digits.
+pub fn is_valid_hex(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_digit = b >= 48 && b <= 57
+        let is_lower = b >= 97 && b <= 102
+        let is_upper = b >= 65 && b <= 70
+        if !is_digit && !is_lower && !is_upper {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_scope_part_char(b: u8) -> bool {
+    let is_lower = b >= 97 && b <= 122
+    let is_digit = b >= 48 && b <= 57
+    is_lower || is_digit || b == 46 || b == 45 || b == 95
+}
+
+priv fn is_valid_scope_part(part: str, allow_star: bool) -> bool {
+    if part.is_empty() {
+        return false
+    }
+    if part == "*" {
+        return allow_star
+    }
+    for i in 0..part.len() {
+        if !is_scope_part_char(part.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `scope` is a well-formed ce-net capability scope such as
+/// `net.scale:*`, `host.room:read`, `search.mesh:content:goal.rows`, or `*:*`.
+pub fn is_valid_scope(scope: str) -> bool {
+    if scope.is_empty() {
+        return false
+    }
+    let parts = scope.split(":")
+    if parts.len() < 2 {
+        return false
+    }
+    if scope == "*:*" {
+        return true
+    }
+    // First part is the capability API name (must not be `*` unless exact `*:*`).
+    if !is_valid_scope_part(parts[0], false) {
+        return false
+    }
+    for i in 1..parts.len() {
+        let is_last = i + 1 == parts.len()
+        if !is_valid_scope_part(parts[i], is_last) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff a single `granted` scope authorizes `required` scope.
+/// Fail-closed: any malformed scope returns false.
+pub fn scope_matches(granted: str, required: str) -> bool {
+    if !is_valid_scope(granted) || !is_valid_scope(required) {
+        return false
+    }
+    if granted == "*:*" {
+        return true
+    }
+    if granted == required {
+        return true
+    }
+    let g_parts = granted.split(":")
+    let r_parts = required.split(":")
+    let g_len = g_parts.len()
+    let r_len = r_parts.len()
+
+    // Wildcard trailing `*` in granted matches one or more trailing segments in required.
+    if g_parts[g_len - 1] != "*" {
+        return false
+    }
+    let prefix_len = g_len - 1
+    if r_len < g_len {
+        return false
+    }
+    for i in 0..prefix_len {
+        if g_parts[i] != r_parts[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate structural envelope fields and time bounds at `now_s` (fail-closed).
+pub fn CapToken.validate_envelope(tok: CapToken, now_s: u64) fails { CapError } {
+    if tok.token_id.trim().is_empty() {
+        fail .EmptyTokenId
+    }
+    // Ed25519 public keys are 32 bytes (64 hex chars); signatures are 64 bytes (128 hex chars).
+    if !is_valid_hex(tok.issuer_pk_hex, 64) || !is_valid_hex(tok.subject_pk_hex, 64) {
+        fail .InvalidKey
+    }
+    if !is_valid_hex(tok.sig_hex, 128) {
+        fail .InvalidSignature
+    }
+    if tok.scopes.is_empty() {
+        fail .EmptyScopes
+    }
+    for i in 0..tok.scopes.len() {
+        if !is_valid_scope(tok.scopes[i]) {
+            fail .InvalidScope
+        }
+    }
+    if tok.issued_at_s > tok.expires_at_s {
+        fail .InvalidValidityWindow
+    }
+    if now_s < tok.issued_at_s {
+        fail .NotYetValid
+    }
+    if now_s >= tok.expires_at_s {
+        fail .Expired
+    }
+}
+
+/// Verify that `tok` is valid at `now_s` and grants `required_scope`.
+pub fn CapToken.authorize(tok: CapToken, required_scope: str, now_s: u64) fails { CapError } {
+    tok.validate_envelope(now_s)?
+    if !is_valid_scope(required_scope) {
+        fail .InvalidScope
+    }
+    for i in 0..tok.scopes.len() {
+        if scope_matches(tok.scopes[i], required_scope) {
+            return
+        }
+    }
+    fail .ScopeDenied
+}
+
+/// Verify that `child` is a valid attenuated delegation of `parent` at `now_s`:
+/// - Both envelopes must be valid and unexpired at `now_s`.
+/// - `child.parent_id == parent.token_id`.
+/// - `child.issuer_pk_hex == parent.subject_pk_hex`.
+/// - `child.expires_at_s <= parent.expires_at_s`.
+/// - Every scope in `child.scopes` must be covered by at least one scope in `parent.scopes`.
+pub fn verify_attenuation(parent: CapToken, child: CapToken, now_s: u64) fails { CapError } {
+    parent.validate_envelope(now_s)?
+    child.validate_envelope(now_s)?
+
+    if child.parent_id != parent.token_id {
+        fail .AttenuationChainMismatch
+    }
+    if child.issuer_pk_hex != parent.subject_pk_hex {
+        fail .AttenuationIssuerMismatch
+    }
+    if child.expires_at_s > parent.expires_at_s {
+        fail .AttenuationExpiryEscalation
+    }
+
+    for i in 0..child.scopes.len() {
+        let c_scope = child.scopes[i]
+        let covered = false
+        for j in 0..parent.scopes.len() {
+            if scope_matches(parent.scopes[j], c_scope) {
+                covered = true
+            }
+        }
+        if !covered {
+            fail .AttenuationScopeEscalation
+        }
+    }
+}
+
+/// Returns true iff `token_id` appears in `revoked_ids`.
+pub fn is_revoked(token_id: str, revoked_ids: [str]) -> bool {
+    if token_id.is_empty() {
+        return false
+    }
+    for i in 0..revoked_ids.len() {
+        if revoked_ids[i] == token_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Strict multi-hop delegation chain verification with revocation checking.
+///
+/// Ordered root-to-leaf (`chain[0]` is root, `chain[chain.len() - 1]` is leaf).
+/// Fail-closed on:
+/// - empty chain
+/// - any revoked token ID (or revoked `parent_id`)
+/// - duplicate token IDs (cycles)
+/// - invalid/expired/not-yet-valid token envelope at `now_s`
+/// - broken `parent_id` or `issuer_pk_hex == parent.subject_pk_hex` link
+/// - expiry or scope escalation across any hop
+/// - leaf token not authorizing `req_scope`
+pub fn verify_chain_strict(
+    chain: [CapToken],
+    revoked_ids: [str],
+    req_scope: str,
+    now_s: u64,
+) fails { CapError } {
+    if chain.len() == 0 {
+        fail .EmptyChain
+    }
+    if !is_valid_scope(req_scope) {
+        fail .InvalidScope
+    }
+
+    for i in 0..chain.len() {
+        let tok = chain[i]
+        if is_revoked(tok.token_id, revoked_ids) {
+            fail .Revoked
+        }
+        if !tok.parent_id.is_empty() && is_revoked(tok.parent_id, revoked_ids) {
+            fail .Revoked
+        }
+        for j in 0..i {
+            if chain[j].token_id == tok.token_id {
+                fail .DuplicateTokenId
+            }
+        }
+        tok.validate_envelope(now_s)?
+        if i > 0 {
+            verify_attenuation(chain[i - 1], tok, now_s)?
+        }
+    }
+
+    let leaf = chain[chain.len() - 1]
+    leaf.authorize(req_scope, now_s)?
+}
+
+/// Verify a multi-hop capability delegation chain with revocation ID check.
+/// Returns `true` iff the entire chain is valid, unrevoked, properly attenuated,
+/// and the leaf token authorizes `req_scope` at `now_s`. Fail-closed (`false`) on any error.
+pub fn verify_chain(
+    chain: [CapToken],
+    revoked_ids: [str],
+    req_scope: str,
+    now_s: u64,
+) -> bool {
+    let res = try verify_chain_strict(chain, revoked_ids, req_scope, now_s)
+    res.is_ok()
+}

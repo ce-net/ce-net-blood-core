@@ -1,0 +1,244 @@
+namespace ce_net_core.uri
+
+/// Errors returned when parsing or validating a `ce://` URI.
+@derive(Copy, Eq)
+pub enum UriError {
+    InvalidScheme
+    EmptyHost
+    InvalidHost
+    MissingSegment
+    PathTraversal
+    InvalidCharacter
+}
+
+/// Typed classification of a canonical `ce://` URI.
+@derive(Eq)
+pub enum UriKind {
+    Cell { api: str, op: str }
+    Site { slug: str, path: str }
+    Files { path: str }
+    Repo { name: str, path: str }
+    App { app: str, path: str }
+}
+
+/// Parsed and validated `ce://` URI.
+@derive(Eq)
+pub struct CeUri {
+    pub kind: UriKind
+    pub host: str
+    pub path: str
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    let is_lower = b >= 97 && b <= 122
+    let is_digit = b >= 48 && b <= 57
+    is_lower || is_digit || b == 46 || b == 45 || b == 95
+}
+
+priv fn is_segment_char(b: u8) -> bool {
+    let is_lower = b >= 97 && b <= 122
+    let is_upper = b >= 65 && b <= 90
+    let is_digit = b >= 48 && b <= 57
+    is_lower || is_upper || is_digit || b == 46 || b == 45 || b == 95 || b == 58 || b == 126
+}
+
+priv fn validate_host(host: str) fails { UriError } {
+    if host.is_empty() {
+        fail .EmptyHost
+    }
+    let first = host.byte(0)
+    let last = host.byte(host.len() - 1)
+    if first == 46 || first == 45 || last == 46 || last == 45 {
+        fail .InvalidHost
+    }
+    let prev_dot = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !is_host_char(b) {
+            fail .InvalidHost
+        }
+        if b == 46 && prev_dot {
+            fail .InvalidHost
+        }
+        prev_dot = b == 46
+    }
+}
+
+priv fn validate_segment(seg: str) fails { UriError } {
+    if seg.is_empty() {
+        fail .MissingSegment
+    }
+    if seg == "." || seg == ".." {
+        fail .PathTraversal
+    }
+    for i in 0..seg.len() {
+        if !is_segment_char(seg.byte(i)) {
+            fail .InvalidCharacter
+        }
+    }
+}
+
+priv fn split_clean_segments(raw_path: str) -> Vec<str> fails { UriError } {
+    let segs: Vec<str> = []
+    if raw_path.is_empty() {
+        return segs
+    }
+    let parts = raw_path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.is_empty() {
+            continue
+        }
+        validate_segment(p)?
+        segs.push(move p)
+    }
+    segs
+}
+
+priv fn join_segments(segs: Vec<str>, start: u64) -> str {
+    let out = ""
+    for i in start..segs.len() {
+        if i > start {
+            out.push("/")
+        }
+        out.push(segs[i])
+    }
+    out
+}
+
+/// Parse and validate a `ce://` URI string into a typed `CeUri`.
+///
+/// Supported canonical forms:
+/// - `ce://cell/<api>/<op>`
+/// - `ce://site/<slug>[/<path>]`
+/// - `ce://files/<path>`
+/// - `ce://repo/<name>[/<path>]`
+/// - `ce://<app>[/<path>]`
+pub fn parse_uri(input: str) -> CeUri fails { UriError } {
+    let trimmed = input.trim()
+    if trimmed.len() < 6 {
+        fail .InvalidScheme
+    }
+    // Reject control characters, whitespace, query/fragment/userinfo markers in raw input.
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32 || b == 127 || b == 64 || b == 63 || b == 35 || b == 92 {
+            fail .InvalidCharacter
+        }
+    }
+    let scheme_prefix = to_ascii_lower(trimmed[0..5].clone())
+    if scheme_prefix != "ce://" {
+        fail .InvalidScheme
+    }
+    let rest = trimmed[5..trimmed.len()].clone()
+    if rest.is_empty() {
+        fail .EmptyHost
+    }
+
+    let raw_host = ""
+    let raw_path = ""
+    let slash_idx = rest.find("/") catch { NotFound { .. } => rest.len() }
+    if slash_idx == rest.len() {
+        raw_host = rest.clone()
+    } else {
+        raw_host = rest[0..slash_idx].clone()
+        raw_path = rest[slash_idx + 1..rest.len()].clone()
+    }
+
+    let host = to_ascii_lower(raw_host)
+    validate_host(host)?
+    let segs = split_clean_segments(raw_path)?
+
+    if host == "cell" {
+        if segs.len() != 2 {
+            fail .MissingSegment
+        }
+        let api = to_ascii_lower(segs[0])
+        validate_host(api)?
+        let op = segs[1].clone()
+        let path = "$api/$op"
+        return CeUri {
+            kind: .Cell { api: move api, op: move op }
+            host: move host
+            path: move path
+        }
+    }
+
+    if host == "site" {
+        if segs.len() < 1 {
+            fail .MissingSegment
+        }
+        let slug = to_ascii_lower(segs[0])
+        validate_host(slug)?
+        let sub = join_segments(segs, 1)
+        let path = if sub.is_empty() { slug.clone() } else { "$slug/$sub" }
+        return CeUri {
+            kind: .Site { slug: move slug, path: move sub }
+            host: move host
+            path: move path
+        }
+    }
+
+    if host == "files" {
+        if segs.len() < 1 {
+            fail .MissingSegment
+        }
+        let file_path = join_segments(segs, 0)
+        return CeUri {
+            kind: .Files { path: file_path.clone() }
+            host: move host
+            path: move file_path
+        }
+    }
+
+    if host == "repo" {
+        if segs.len() < 1 {
+            fail .MissingSegment
+        }
+        let name = to_ascii_lower(segs[0])
+        validate_host(name)?
+        let sub = join_segments(segs, 1)
+        let path = if sub.is_empty() { name.clone() } else { "$name/$sub" }
+        return CeUri {
+            kind: .Repo { name: move name, path: move sub }
+            host: move host
+            path: move path
+        }
+    }
+
+    let app_path = join_segments(segs, 0)
+    CeUri {
+        kind: .App { app: host.clone(), path: app_path.clone() }
+        host: move host
+        path: move app_path
+    }
+}
+
+/// Return the canonical `ce://` string representation of a parsed URI.
+pub fn CeUri.canonical(u: CeUri) -> str {
+    if u.path.is_empty() {
+        return "ce://${u.host}"
+    }
+    "ce://${u.host}/${u.path}"
+}
+
+/// Parse and return the canonical `ce://` URI string.
+pub fn canonicalize(input: str) -> str fails { UriError } {
+    let parsed = parse_uri(input)?
+    parsed.canonical()
+}

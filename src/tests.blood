@@ -1,0 +1,589 @@
+namespace ce_net_core.tests
+
+priv fn pk_a() -> str {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+priv fn pk_b() -> str {
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+
+priv fn pk_c() -> str {
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}
+
+priv fn sig_ok() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+// === URI tests ===
+
+test "uri parses and canonicalizes cell, site, files, repo, and app" {
+    let cell_u = ce_net_core.uri.parse_uri("CE://CELL/State.Store/Get")?
+    assert cell_u.canonical() == "ce://cell/state.store/Get"
+    assert cell_u.kind == .Cell { api: "state.store", op: "Get" }
+
+    let site_u = ce_net_core.uri.parse_uri("ce://site/Twinton/docs/intro/")?
+    assert site_u.canonical() == "ce://site/twinton/docs/intro"
+    assert site_u.kind == .Site { slug: "twinton", path: "docs/intro" }
+
+    let files_u = ce_net_core.uri.parse_uri("ce://files/Agent-Results//All-Work-Status.html")?
+    assert files_u.canonical() == "ce://files/Agent-Results/All-Work-Status.html"
+    assert files_u.kind == .Files { path: "Agent-Results/All-Work-Status.html" }
+
+    let repo_u = ce_net_core.uri.parse_uri("ce://repo/Foreman/prompts/AGENTS.md")?
+    assert repo_u.canonical() == "ce://repo/foreman/prompts/AGENTS.md"
+    assert repo_u.kind == .Repo { name: "foreman", path: "prompts/AGENTS.md" }
+
+    let app_u = ce_net_core.uri.parse_uri("ce://Foreman/")?
+    assert app_u.canonical() == "ce://foreman"
+    assert app_u.kind == .App { app: "foreman", path: "" }
+
+    assert ce_net_core.uri.canonicalize("  ce://all-work-status/Agent-Progress-Index.html ")? == "ce://all-work-status/Agent-Progress-Index.html"
+}
+
+test "uri rejects invalid schemes, traversal, bad hosts, and missing segments" {
+    let r1 = try ce_net_core.uri.parse_uri("https://ce-net.com")
+    assert r1.is_err()
+
+    let r2 = try ce_net_core.uri.parse_uri("ce://files/Agent-Results/../secrets")
+    assert r2.is_err()
+
+    let r3 = try ce_net_core.uri.parse_uri("ce://cell/state.store")
+    assert r3.is_err()
+
+    let r4 = try ce_net_core.uri.parse_uri("ce://site/")
+    assert r4.is_err()
+
+    let r5 = try ce_net_core.uri.parse_uri("ce://repo/")
+    assert r5.is_err()
+
+    let r6 = try ce_net_core.uri.parse_uri("ce://user@foreman")
+    assert r6.is_err()
+
+    let r7 = try ce_net_core.uri.parse_uri("ce://-badhost/foo")
+    assert r7.is_err()
+
+    let r8 = try ce_net_core.uri.parse_uri("ce://foreman?token=secret")
+    assert r8.is_err()
+}
+
+// === Capability tests ===
+
+test "cap scope matching handles exact, wildcard, and rejects prefix confusion" {
+    assert ce_net_core.cap.scope_matches("host.room:read", "host.room:read")
+    assert !ce_net_core.cap.scope_matches("host.room:read", "host.room:write")
+
+    assert ce_net_core.cap.scope_matches("net.scale:*", "net.scale:deploy")
+    assert ce_net_core.cap.scope_matches("net.scale:*", "net.scale:open:status")
+    assert !ce_net_core.cap.scope_matches("net.scale:*", "net.scale2:deploy")
+
+    assert ce_net_core.cap.scope_matches("*:*", "state.store:write")
+    assert !ce_net_core.cap.scope_matches("net.scale:read", "net.scale:*")
+    assert !ce_net_core.cap.scope_matches("", "host.room:read")
+    assert !ce_net_core.cap.scope_matches("badscope", "badscope")
+}
+
+test "cap authorization enforces expiry, not-yet-valid, and scope denial fail-closed" {
+    let tok = ce_net_core.cap.CapToken {
+        token_id: "tok-root-1"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:*", "host.room:read"]
+        issued_at_s: 1000
+        expires_at_s: 2000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+
+    // Valid authorization within window
+    tok.authorize("net.scale:deploy", 1500)?
+    tok.authorize("host.room:read", 1000)?
+
+    // Fail-closed at exact expiry and after
+    let exp_exact = try tok.authorize("host.room:read", 2000)
+    assert exp_exact.is_err()
+
+    let exp_after = try tok.authorize("host.room:read", 2500)
+    assert exp_after.is_err()
+
+    // Fail-closed before issued_at
+    let early = try tok.authorize("host.room:read", 999)
+    assert early.is_err()
+
+    // Fail-closed on ungranted scope
+    let denied = try tok.authorize("host.room:write", 1500)
+    assert denied.is_err()
+
+    // Fail-closed on invalid key length
+    let bad_key_tok = ce_net_core.cap.CapToken {
+        token_id: "tok-bad"
+        issuer_pk_hex: "abcd"
+        subject_pk_hex: pk_b()
+        scopes: ["host.room:read"]
+        issued_at_s: 1000
+        expires_at_s: 2000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+    let bad_key_res = try bad_key_tok.authorize("host.room:read", 1500)
+    assert bad_key_res.is_err()
+}
+
+test "cap attenuation allows subset narrowing and denies escalation" {
+    let parent = ce_net_core.cap.CapToken {
+        token_id: "tok-parent"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:*", "host.room:read"]
+        issued_at_s: 1000
+        expires_at_s: 5000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+
+    let valid_child = ce_net_core.cap.CapToken {
+        token_id: "tok-child-ok"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy", "host.room:read"]
+        issued_at_s: 1200
+        expires_at_s: 4000
+        parent_id: "tok-parent"
+        sig_hex: sig_ok()
+    }
+    ce_net_core.cap.verify_attenuation(parent, valid_child, 1500)?
+
+    // Scope escalation denied
+    let esc_scope = ce_net_core.cap.CapToken {
+        token_id: "tok-child-esc-scope"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy", "host.room:write"]
+        issued_at_s: 1200
+        expires_at_s: 4000
+        parent_id: "tok-parent"
+        sig_hex: sig_ok()
+    }
+    let r_scope = try ce_net_core.cap.verify_attenuation(parent, esc_scope, 1500)
+    assert r_scope.is_err()
+
+    // Expiry escalation denied
+    let esc_exp = ce_net_core.cap.CapToken {
+        token_id: "tok-child-esc-exp"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 5001
+        parent_id: "tok-parent"
+        sig_hex: sig_ok()
+    }
+    let r_exp = try ce_net_core.cap.verify_attenuation(parent, esc_exp, 1500)
+    assert r_exp.is_err()
+
+    // Issuer mismatch denied
+    let bad_issuer = ce_net_core.cap.CapToken {
+        token_id: "tok-child-bad-issuer"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 4000
+        parent_id: "tok-parent"
+        sig_hex: sig_ok()
+    }
+    let r_issuer = try ce_net_core.cap.verify_attenuation(parent, bad_issuer, 1500)
+    assert r_issuer.is_err()
+
+    // Parent ID mismatch denied
+    let bad_parent_id = ce_net_core.cap.CapToken {
+        token_id: "tok-child-bad-parent"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 4000
+        parent_id: "tok-other"
+        sig_hex: sig_ok()
+    }
+    let r_pid = try ce_net_core.cap.verify_attenuation(parent, bad_parent_id, 1500)
+    assert r_pid.is_err()
+}
+
+// === Wire JSON round-trip tests ===
+
+test "wire request, response, cap token, and state record json round-trips" {
+    let req = ce_net_core.wire.CellCallReq {
+        version: ce_net_core.wire.WIRE_VERSION
+        request_id: "req-001"
+        target_uri: "ce://cell/state.store/Put"
+        cap_token_id: "tok-child-ok"
+        caller_pk_hex: pk_c()
+        payload_json: "{\"k\":\"v\"}"
+        sent_at_s: 1735420000
+    }
+    let req_json = ce_net_core.wire.encode_req(req)?
+    let req_rt = ce_net_core.wire.decode_req(req_json)?
+    assert req_rt == req
+
+    let ok_resp = ce_net_core.wire.CellCallResp.ok_resp("req-001", "{\"stored\":true}", "foreman-ops-1", 1735420001)
+    let ok_json = ce_net_core.wire.encode_resp(ok_resp)?
+    let ok_rt = ce_net_core.wire.decode_resp(ok_json)?
+    assert ok_rt == ok_resp
+
+    let err_resp = ce_net_core.wire.CellCallResp.err_resp("req-002", "CAP_DENIED", "missing scope", false, "debian", 1735420002)
+    let err_json = ce_net_core.wire.encode_resp(err_resp)?
+    let err_rt = ce_net_core.wire.decode_resp(err_json)?
+    assert err_rt == err_resp
+
+    let rec = ce_net_core.wire.StateRecord {
+        namespace_key: "foreman.goals"
+        record_key: "win-4b20"
+        version: 3
+        value_json: "{\"status\":\"active\"}"
+        owner_pk_hex: pk_a()
+        updated_at_s: 1735420005
+    }
+    assert rec.scoped_key() == "foreman.goals/win-4b20"
+    let rec_json = ce_net_core.wire.encode_state_record(rec)?
+    let rec_rt = ce_net_core.wire.decode_state_record(rec_json)?
+    assert rec_rt == rec
+
+    let tok = ce_net_core.cap.CapToken {
+        token_id: "tok-rt"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["state.store:read"]
+        issued_at_s: 100
+        expires_at_s: 900
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+    let tok_json = std.json.encode(tok)
+    let tok_rt = std.json.decode<ce_net_core.cap.CapToken>(tok_json)?
+    assert tok_rt == tok
+}
+
+test "wire rejects non-cell target uri, invalid response state, and traversal state keys" {
+    let bad_req = ce_net_core.wire.CellCallReq {
+        version: ce_net_core.wire.WIRE_VERSION
+        request_id: "req-bad-uri"
+        target_uri: "ce://site/twinton"
+        cap_token_id: "tok-1"
+        caller_pk_hex: pk_a()
+        payload_json: "{}"
+        sent_at_s: 100
+    }
+    let r_uri = try ce_net_core.wire.encode_req(bad_req)
+    assert r_uri.is_err()
+
+    let bad_resp = ce_net_core.wire.CellCallResp {
+        version: ce_net_core.wire.WIRE_VERSION
+        request_id: "req-bad-resp"
+        ok: false
+        result_json: ""
+        error: .None
+        served_by: "debian"
+        served_at_s: 100
+    }
+    let r_resp = try ce_net_core.wire.encode_resp(bad_resp)
+    assert r_resp.is_err()
+
+    let bad_rec = ce_net_core.wire.StateRecord {
+        namespace_key: "foreman"
+        record_key: "../escape"
+        version: 1
+        value_json: "{}"
+        owner_pk_hex: pk_a()
+        updated_at_s: 100
+    }
+    let r_rec = try ce_net_core.wire.encode_state_record(bad_rec)
+    assert r_rec.is_err()
+
+    let bad_json = try ce_net_core.wire.decode_req("{not valid json")
+    assert bad_json.is_err()
+}
+
+// === Multi-hop capability chain & revocation tests ===
+
+priv fn pk_d() -> str {
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+}
+
+test "cap verify_chain validates 3-hop attenuated chain and rejects revocations" {
+    let root = ce_net_core.cap.CapToken {
+        token_id: "tok-root"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:*", "state.store:*"]
+        issued_at_s: 1000
+        expires_at_s: 9000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+    let mid = ce_net_core.cap.CapToken {
+        token_id: "tok-mid"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:*", "state.store:read"]
+        issued_at_s: 1100
+        expires_at_s: 6000
+        parent_id: "tok-root"
+        sig_hex: sig_ok()
+    }
+    let leaf = ce_net_core.cap.CapToken {
+        token_id: "tok-leaf"
+        issuer_pk_hex: pk_c()
+        subject_pk_hex: pk_d()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 3000
+        parent_id: "tok-mid"
+        sig_hex: sig_ok()
+    }
+
+    let chain: Vec<ce_net_core.cap.CapToken> = [root.clone(), mid.clone(), leaf.clone()]
+    let no_revoked: Vec<str> = []
+
+    // Valid 3-hop chain for granted leaf scope
+    assert ce_net_core.cap.verify_chain(chain, no_revoked, "net.scale:deploy", 2000)
+
+    // Leaf does not carry state.store:read even though mid did
+    assert !ce_net_core.cap.verify_chain(chain, no_revoked, "state.store:read", 2000)
+
+    // Revoked root, mid, or leaf fails closed
+    let rev_root: Vec<str> = ["tok-root"]
+    let rev_mid: Vec<str> = ["tok-other", "tok-mid"]
+    let rev_leaf: Vec<str> = ["tok-leaf"]
+    assert !ce_net_core.cap.verify_chain(chain, rev_root, "net.scale:deploy", 2000)
+    assert !ce_net_core.cap.verify_chain(chain, rev_mid, "net.scale:deploy", 2000)
+    assert !ce_net_core.cap.verify_chain(chain, rev_leaf, "net.scale:deploy", 2000)
+
+    // Unrelated revocation does not block valid chain
+    let rev_other: Vec<str> = ["tok-unrelated"]
+    assert ce_net_core.cap.verify_chain(chain, rev_other, "net.scale:deploy", 2000)
+
+    // Single-hop valid chain
+    let single: Vec<ce_net_core.cap.CapToken> = [root.clone()]
+    assert ce_net_core.cap.verify_chain(single, no_revoked, "state.store:write", 2000)
+}
+
+test "cap verify_chain fails closed on empty chain, expiry, broken links, escalation, and cycles" {
+    let empty_chain: Vec<ce_net_core.cap.CapToken> = []
+    let no_revoked: Vec<str> = []
+    assert !ce_net_core.cap.verify_chain(empty_chain, no_revoked, "net.scale:deploy", 2000)
+
+    let root = ce_net_core.cap.CapToken {
+        token_id: "tok-root"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1000
+        expires_at_s: 5000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+    let valid_child = ce_net_core.cap.CapToken {
+        token_id: "tok-child"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 3000
+        parent_id: "tok-root"
+        sig_hex: sig_ok()
+    }
+
+    // Expired leaf at now_s == 3000
+    let ok_chain: Vec<ce_net_core.cap.CapToken> = [root.clone(), valid_child.clone()]
+    assert !ce_net_core.cap.verify_chain(ok_chain, no_revoked, "net.scale:deploy", 3000)
+    // Not yet valid leaf at now_s == 1150
+    assert !ce_net_core.cap.verify_chain(ok_chain, no_revoked, "net.scale:deploy", 1150)
+
+    // Broken issuer/subject link
+    let bad_issuer_child = ce_net_core.cap.CapToken {
+        token_id: "tok-child-bad-iss"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 3000
+        parent_id: "tok-root"
+        sig_hex: sig_ok()
+    }
+    let broken_iss: Vec<ce_net_core.cap.CapToken> = [root.clone(), bad_issuer_child]
+    assert !ce_net_core.cap.verify_chain(broken_iss, no_revoked, "net.scale:deploy", 2000)
+
+    // Broken parent_id link
+    let bad_parent_child = ce_net_core.cap.CapToken {
+        token_id: "tok-child-bad-pid"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 3000
+        parent_id: "tok-wrong"
+        sig_hex: sig_ok()
+    }
+    let broken_pid: Vec<ce_net_core.cap.CapToken> = [root.clone(), bad_parent_child]
+    assert !ce_net_core.cap.verify_chain(broken_pid, no_revoked, "net.scale:deploy", 2000)
+
+    // Scope escalation in child
+    let esc_child = ce_net_core.cap.CapToken {
+        token_id: "tok-child-esc"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:*"]
+        issued_at_s: 1200
+        expires_at_s: 3000
+        parent_id: "tok-root"
+        sig_hex: sig_ok()
+    }
+    let esc_chain: Vec<ce_net_core.cap.CapToken> = [root.clone(), esc_child]
+    assert !ce_net_core.cap.verify_chain(esc_chain, no_revoked, "net.scale:deploy", 2000)
+
+    // Duplicate token_id cycle rejected
+    let dup_child = ce_net_core.cap.CapToken {
+        token_id: "tok-root"
+        issuer_pk_hex: pk_b()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:deploy"]
+        issued_at_s: 1200
+        expires_at_s: 3000
+        parent_id: "tok-root"
+        sig_hex: sig_ok()
+    }
+    let dup_chain: Vec<ce_net_core.cap.CapToken> = [root.clone(), dup_child]
+    assert !ce_net_core.cap.verify_chain(dup_chain, no_revoked, "net.scale:deploy", 2000)
+}
+
+// === Global ce:// mesh router tests ===
+
+test "router resolves market (global + mesh), cell, site, files, repo, and app" {
+    let hosts: Vec<str> = ["debian", "foreman-ops-1", "leif-desk"]
+    let empty_hosts: Vec<str> = []
+
+    // ce://market with mesh peers uses local primary + global fallback
+    let m_mesh = ce_net_core.router.resolve_route("CE://Market/listings/42", hosts)
+    assert m_mesh.allowed
+    assert m_mesh.kind == .Market
+    assert m_mesh.scope == .GlobalAndMesh
+    assert m_mesh.canonical_uri == "ce://market/listings/42"
+    assert m_mesh.target_host == "debian"
+    assert m_mesh.fallback_hosts.len() == 3
+    assert m_mesh.fallback_hosts[0] == "foreman-ops-1"
+    assert m_mesh.fallback_hosts[1] == "leif-desk"
+    assert m_mesh.fallback_hosts[2] == ce_net_core.router.GLOBAL_MARKET_HOST
+
+    // ce://market with no local mesh peers still resolves globally
+    let m_global = ce_net_core.router.resolve_route("ce://market", empty_hosts)
+    assert m_global.allowed
+    assert m_global.kind == .Market
+    assert m_global.scope == .GlobalAndMesh
+    assert m_global.canonical_uri == "ce://market"
+    assert m_global.target_host == ce_net_core.router.GLOBAL_MARKET_HOST
+    assert m_global.fallback_hosts.len() == 0
+
+    // ce://cell/<api>/<op>
+    let r_cell = ce_net_core.router.resolve_route("ce://cell/state.store/Get", hosts)
+    assert r_cell.allowed
+    assert r_cell.kind == .Cell
+    assert r_cell.scope == .LocalMesh
+    assert r_cell.canonical_uri == "ce://cell/state.store/Get"
+    assert r_cell.target_host == "debian"
+    assert r_cell.fallback_hosts.len() == 2
+
+    // ce://site/<slug>
+    let r_site = ce_net_core.router.resolve_route("ce://site/twinton/docs", hosts)
+    assert r_site.allowed
+    assert r_site.kind == .Site
+    assert r_site.scope == .LocalMesh
+    assert r_site.canonical_uri == "ce://site/twinton/docs"
+
+    // ce://files/<path>
+    let r_files = ce_net_core.router.resolve_route("ce://files/Agent-Results/All-Work-Status.html", hosts)
+    assert r_files.allowed
+    assert r_files.kind == .Files
+    assert r_files.scope == .LocalMesh
+
+    // ce://repo/<name>
+    let r_repo = ce_net_core.router.resolve_route("ce://repo/foreman/prompts/AGENTS.md", hosts)
+    assert r_repo.allowed
+    assert r_repo.kind == .Repo
+    assert r_repo.scope == .LocalMesh
+
+    // ce://<app>
+    let r_app = ce_net_core.router.resolve_route("ce://foreman", hosts)
+    assert r_app.allowed
+    assert r_app.kind == .App
+    assert r_app.scope == .LocalMesh
+}
+
+test "router fails closed on unsafe schemes, traversal, and missing mesh hosts" {
+    let hosts: Vec<str> = ["debian"]
+    let empty_hosts: Vec<str> = []
+
+    let r_https = ce_net_core.router.resolve_route("https://ce-net.com/market", hosts)
+    assert !r_https.allowed
+    assert r_https.kind == .Rejected
+    assert r_https.scope == .Denied
+
+    let r_js = ce_net_core.router.resolve_route("javascript:alert(1)", hosts)
+    assert !r_js.allowed
+    assert r_js.kind == .Rejected
+
+    let r_file = ce_net_core.router.resolve_route("file:///etc/passwd", hosts)
+    assert !r_file.allowed
+    assert r_file.kind == .Rejected
+
+    let r_trav = ce_net_core.router.resolve_route("ce://files/Agent-Results/../secrets", hosts)
+    assert !r_trav.allowed
+    assert r_trav.kind == .Rejected
+
+    // Non-market local mesh routes fail closed when no valid mesh hosts exist
+    let r_no_host = ce_net_core.router.resolve_route("ce://cell/state.store/Get", empty_hosts)
+    assert !r_no_host.allowed
+    assert r_no_host.kind == .Rejected
+    assert r_no_host.reason == "no_mesh_host"
+
+    // Blank/invalid mesh host entries are ignored
+    let dirty_hosts: Vec<str> = ["", "   ", "-badhost", "foreman-ops-1", "foreman-ops-1"]
+    let r_clean = ce_net_core.router.resolve_route("ce://site/twinton", dirty_hosts)
+    assert r_clean.allowed
+    assert r_clean.target_host == "foreman-ops-1"
+    assert r_clean.fallback_hosts.len() == 0
+}
+
+// === C-ABI FFI export tests ===
+
+test "ffi exports validate uris, check scopes, classify routes, and reject invalid utf8" {
+    let valid_uri = std.bytes.of_str("ce://cell/state.store/Get")
+    assert ce_net_core.ffi.cenet_is_valid_ce_uri(valid_uri) == 1u8
+    assert ce_net_core.ffi.cenet_route_kind(valid_uri) == 2u8
+
+    let market_uri = std.bytes.of_str("ce://market/items")
+    assert ce_net_core.ffi.cenet_is_valid_ce_uri(market_uri) == 1u8
+    assert ce_net_core.ffi.cenet_route_kind(market_uri) == 1u8
+
+    assert ce_net_core.ffi.cenet_route_kind(std.bytes.of_str("ce://site/twinton")) == 3u8
+    assert ce_net_core.ffi.cenet_route_kind(std.bytes.of_str("ce://files/Agent-Results/ceo.md")) == 4u8
+    assert ce_net_core.ffi.cenet_route_kind(std.bytes.of_str("ce://repo/foreman")) == 5u8
+    assert ce_net_core.ffi.cenet_route_kind(std.bytes.of_str("ce://foreman")) == 6u8
+
+    let bad_uri = std.bytes.of_str("https://evil.example")
+    assert ce_net_core.ffi.cenet_is_valid_ce_uri(bad_uri) == 0u8
+    assert ce_net_core.ffi.cenet_route_kind(bad_uri) == 0u8
+
+    let bad_utf8: Vec<u8> = [255u8, 254u8]
+    assert ce_net_core.ffi.cenet_is_valid_ce_uri(bad_utf8) == 0u8
+    assert ce_net_core.ffi.cenet_route_kind(bad_utf8) == 0u8
+
+    let g_wild = std.bytes.of_str("net.scale:*")
+    let r_dep = std.bytes.of_str("net.scale:deploy")
+    let r_other = std.bytes.of_str("host.room:write")
+    assert ce_net_core.ffi.cenet_scope_allows(g_wild, r_dep) == 1u8
+    assert ce_net_core.ffi.cenet_scope_allows(g_wild, r_other) == 0u8
+    assert ce_net_core.ffi.cenet_scope_allows(bad_utf8, r_dep) == 0u8
+    assert ce_net_core.ffi.cenet_scope_allows(g_wild, bad_utf8) == 0u8
+}

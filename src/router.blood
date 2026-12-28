@@ -1,0 +1,205 @@
+namespace ce_net_core.router
+
+/// Default global host for `ce://market` when no local mesh peer is available or as fallback.
+pub const GLOBAL_MARKET_HOST: str = "market.ce-net.com"
+
+/// Route kind classification for a `ce://` URI.
+@derive(Copy, Eq)
+pub enum RouteKind {
+    Rejected
+    Market
+    Cell
+    Site
+    Files
+    Repo
+    App
+}
+
+/// Network scope for a resolved route.
+@derive(Copy, Eq)
+pub enum RouteScope {
+    Denied
+    LocalMesh
+    GlobalAndMesh
+}
+
+/// Deterministic routing decision returned by `resolve_route`.
+@derive(Eq)
+pub struct RouteDecision {
+    pub allowed: bool
+    pub kind: RouteKind
+    pub scope: RouteScope
+    pub canonical_uri: str
+    pub target_host: str
+    pub fallback_hosts: Vec<str>
+    pub reason: str
+}
+
+priv fn is_valid_mesh_host(h: str) -> bool {
+    if h.is_empty() {
+        return false
+    }
+    let first = h.byte(0)
+    let last = h.byte(h.len() - 1)
+    if first == 46 || first == 45 || last == 46 || last == 45 {
+        return false
+    }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        let is_lower = b >= 97 && b <= 122
+        let is_upper = b >= 65 && b <= 90
+        let is_digit = b >= 48 && b <= 57
+        let ok = is_lower || is_upper || is_digit || b == 46 || b == 45 || b == 95 || b == 58
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn collect_valid_hosts(mesh_hosts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..mesh_hosts.len() {
+        let h = mesh_hosts[i].trim()
+        if !is_valid_mesh_host(h) {
+            continue
+        }
+        if !out.contains(h) {
+            out.push(move h)
+        }
+    }
+    out
+}
+
+priv fn rejected(reason: str) -> RouteDecision {
+    RouteDecision {
+        allowed: false
+        kind: .Rejected
+        scope: .Denied
+        canonical_uri: ""
+        target_host: ""
+        fallback_hosts: []
+        reason: reason.clone()
+    }
+}
+
+priv fn uri_error_reason(e: ce_net_core.uri.UriError) -> str {
+    match e {
+        .InvalidScheme => "invalid_scheme"
+        .EmptyHost => "empty_host"
+        .InvalidHost => "invalid_host"
+        .MissingSegment => "missing_segment"
+        .PathTraversal => "path_traversal"
+        .InvalidCharacter => "invalid_character"
+    }
+}
+
+/// Numeric FFI code for the route kind of a `ce://` URI:
+/// - `0`: Rejected / invalid URI
+/// - `1`: Market (`ce://market[/...]`)
+/// - `2`: Cell (`ce://cell/<api>/<op>`)
+/// - `3`: Site (`ce://site/<slug>[/<path>]`)
+/// - `4`: Files (`ce://files/<path>`)
+/// - `5`: Repo (`ce://repo/<name>[/<path>]`)
+/// - `6`: App (`ce://<app>[/<path>]`)
+pub fn route_kind_code(uri: str) -> u8 {
+    let .Ok(parsed) = try ce_net_core.uri.parse_uri(uri) else {
+        return 0u8
+    }
+    match parsed.kind {
+        .Cell { .. } => 2u8
+        .Site { .. } => 3u8
+        .Files { .. } => 4u8
+        .Repo { .. } => 5u8
+        .App { app, .. } => if app == "market" { 1u8 } else { 6u8 }
+    }
+}
+
+/// Resolve a `ce://` URI against the available `mesh_hosts` (fail-closed).
+///
+/// Supported routes:
+/// - `ce://market[/<path>]`: Global + local mesh (`LocalMesh` primary if peers exist,
+///   with `market.ce-net.com` fallback; or direct `market.ce-net.com` if `mesh_hosts` is empty).
+/// - `ce://cell/<api>/<op>`: Local mesh cell invocation.
+/// - `ce://site/<slug>[/<path>]`: Local mesh site hosting.
+/// - `ce://files/<path>`: Local mesh replicated files.
+/// - `ce://repo/<name>[/<path>]`: Local mesh repository access.
+/// - `ce://<app>[/<path>]`: Local mesh private app.
+///
+/// Any unknown/unsafe scheme, traversal attempt, malformed URI, or mesh-only route
+/// with no valid `mesh_hosts` is rejected fail-closed (`allowed: false`).
+pub fn resolve_route(uri: str, mesh_hosts: [str]) -> RouteDecision {
+    let parsed = ce_net_core.uri.parse_uri(uri) catch {
+        e => return rejected(uri_error_reason(e))
+    }
+    let canonical = parsed.canonical()
+    let hosts = collect_valid_hosts(mesh_hosts)
+
+    // `ce://market` supports both local mesh peers and global fallback.
+    if parsed.kind is .App { app, .. } && app == "market" {
+        if hosts.len() == 0 {
+            return RouteDecision {
+                allowed: true
+                kind: .Market
+                scope: .GlobalAndMesh
+                canonical_uri: move canonical
+                target_host: GLOBAL_MARKET_HOST.clone()
+                fallback_hosts: []
+                reason: "ok_global_market"
+            }
+        }
+        let target = hosts[0].clone()
+        let fallbacks: Vec<str> = []
+        for i in 1..hosts.len() {
+            fallbacks.push(hosts[i].clone())
+        }
+        if !fallbacks.contains(GLOBAL_MARKET_HOST) && target != GLOBAL_MARKET_HOST {
+            fallbacks.push(GLOBAL_MARKET_HOST.clone())
+        }
+        return RouteDecision {
+            allowed: true
+            kind: .Market
+            scope: .GlobalAndMesh
+            canonical_uri: move canonical
+            target_host: move target
+            fallback_hosts: move fallbacks
+            reason: "ok_mesh_and_global_market"
+        }
+    }
+
+    let kind = match parsed.kind {
+        .Cell { .. } => RouteKind.Cell
+        .Site { .. } => RouteKind.Site
+        .Files { .. } => RouteKind.Files
+        .Repo { .. } => RouteKind.Repo
+        .App { .. } => RouteKind.App
+    }
+
+    // All non-market `ce://` routes require at least one valid mesh host (fail-closed).
+    if hosts.len() == 0 {
+        return RouteDecision {
+            allowed: false
+            kind: .Rejected
+            scope: .Denied
+            canonical_uri: move canonical
+            target_host: ""
+            fallback_hosts: []
+            reason: "no_mesh_host"
+        }
+    }
+
+    let target = hosts[0].clone()
+    let fallbacks: Vec<str> = []
+    for i in 1..hosts.len() {
+        fallbacks.push(hosts[i].clone())
+    }
+    RouteDecision {
+        allowed: true
+        kind: kind
+        scope: .LocalMesh
+        canonical_uri: move canonical
+        target_host: move target
+        fallback_hosts: move fallbacks
+        reason: "ok_local_mesh"
+    }
+}

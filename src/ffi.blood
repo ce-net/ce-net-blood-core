@@ -1,0 +1,37 @@
+namespace ce_net_core.ffi
+
+// Clean C-ABI exports (`cenet_*`) for drop-in staticlib / cdylib linking from Rust or C.
+// Every export is fail-closed on invalid UTF-8 or malformed input and delegates directly
+// to the pure Blood core modules with zero duplicated logic.
+
+/// Returns `1` iff `uri` is valid UTF-8 and parses as a canonical `ce://` URI; `0` otherwise.
+@export("cenet_is_valid_ce_uri")
+pub fn cenet_is_valid_ce_uri(uri: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(uri) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    let res = try ce_net_core.uri.parse_uri(s)
+    if res.is_ok() { 1u8 } else { 0u8 }
+}
+
+/// Returns `1` iff both `granted` and `required` are valid UTF-8 and `granted` authorizes `required`; `0` otherwise.
+@export("cenet_scope_allows")
+pub fn cenet_scope_allows(granted: [u8], required: [u8]) -> u8 {
+    let g = std.text.from_utf8_slice(granted) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    let r = std.text.from_utf8_slice(required) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    if ce_net_core.cap.scope_matches(g, r) { 1u8 } else { 0u8 }
+}
+
+/// Returns the numeric `RouteKind` code for `uri`:
+/// `0` = Rejected/invalid, `1` = Market, `2` = Cell, `3` = Site, `4` = Files, `5` = Repo, `6` = App.
+@export("cenet_route_kind")
+pub fn cenet_route_kind(uri: [u8]) -> u8 {
+    let s = std.text.from_utf8_slice(uri) catch {
+        std.Malformed { .. } => return 0u8
+    }
+    ce_net_core.router.route_kind_code(s)
+}
