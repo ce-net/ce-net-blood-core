@@ -131,10 +131,45 @@ pub fn scope_matches(granted: str, required: str) -> bool {
     true
 }
 
+priv fn has_ctrl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// Constant-time (full-length) case-insensitive ASCII hex comparison.
+priv fn hex_eq_ct(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        let ba = ascii_lower_byte(a.byte(i))
+        let bb = ascii_lower_byte(b.byte(i))
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0
+}
+
 /// Validate structural envelope fields and time bounds at `now_s` (fail-closed).
 pub fn CapToken.validate_envelope(tok: CapToken, now_s: u64) fails { CapError } {
-    if tok.token_id.trim().is_empty() {
+    if tok.token_id.is_empty() || has_ctrl_or_space(tok.token_id) {
         fail .EmptyTokenId
+    }
+    if !tok.parent_id.is_empty() && has_ctrl_or_space(tok.parent_id) {
+        fail .AttenuationChainMismatch
     }
     // Ed25519 public keys are 32 bytes (64 hex chars); signatures are 64 bytes (128 hex chars).
     if !is_valid_hex(tok.issuer_pk_hex, 64) || !is_valid_hex(tok.subject_pk_hex, 64) {
@@ -189,7 +224,7 @@ pub fn verify_attenuation(parent: CapToken, child: CapToken, now_s: u64) fails {
     if child.parent_id != parent.token_id {
         fail .AttenuationChainMismatch
     }
-    if child.issuer_pk_hex != parent.subject_pk_hex {
+    if !hex_eq_ct(child.issuer_pk_hex, parent.subject_pk_hex) {
         fail .AttenuationIssuerMismatch
     }
     if child.expires_at_s > parent.expires_at_s {
@@ -210,13 +245,14 @@ pub fn verify_attenuation(parent: CapToken, child: CapToken, now_s: u64) fails {
     }
 }
 
-/// Returns true iff `token_id` appears in `revoked_ids`.
+/// Returns true iff `token_id` appears in `revoked_ids` (trimmed comparison).
 pub fn is_revoked(token_id: str, revoked_ids: [str]) -> bool {
-    if token_id.is_empty() {
+    let tid = token_id.trim()
+    if tid.is_empty() {
         return false
     }
     for i in 0..revoked_ids.len() {
-        if revoked_ids[i] == token_id {
+        if revoked_ids[i].trim() == tid {
             return true
         }
     }

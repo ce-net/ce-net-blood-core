@@ -1546,3 +1546,196 @@ test "governor types round-trip through std.json" {
     let decoded = try std.json.decode<ce_net_core.governor.DelegationRequest>(encoded)
     assert decoded == .Ok(req)
 }
+
+test "security audit: governor blocks uppercase/padded/sub-scope personal locks and UntrustedExternal bypasses" {
+    // Uppercase, whitespace-padded, sub-scope, and wildcard-domain variants of personal lock scopes
+    assert ce_net_core.governor.is_personal_lock_scope("MONEY:PAYOUT")
+    assert ce_net_core.governor.is_personal_lock_scope("  Money:Payout  ")
+    assert ce_net_core.governor.is_personal_lock_scope("money:payout:urgent")
+    assert ce_net_core.governor.is_personal_lock_scope("LEGAL:CONTRACT:SIGN")
+    assert ce_net_core.governor.is_personal_lock_scope("data:delete_permanent:force")
+    assert ce_net_core.governor.is_personal_lock_scope("comms:external_send:email")
+    assert ce_net_core.governor.is_personal_lock_scope("*:payout")
+    assert ce_net_core.governor.is_personal_lock_scope("MONEY:*")
+
+    let upper_payout = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "MONEY:PAYOUT"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(upper_payout, 3600)) == .Err(.PersonalSignatureRequired)
+
+    let sub_payout = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "money:payout:urgent"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(sub_payout, 3600)) == .Err(.PersonalSignatureRequired)
+
+    // Control characters and empty colon segments rejected
+    let ctrl_scope = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read\u{0000}"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(ctrl_scope, 3600)) == .Err(.InvalidScope)
+
+    let empty_seg_scope = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .IsolatedWorker
+        target_isolation: strict_worker_isolation()
+        scope: "repo::read"
+        ttl_s: 600
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(empty_seg_scope, 3600)) == .Err(.InvalidScope)
+
+    // UntrustedExternal target must also be sandboxed and TTL-bounded
+    let ext_unsandboxed = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .UntrustedExternal
+        target_isolation: ce_net_core.governor.IsolationProfile {
+            sandboxed: false
+            fs_root_scoped: false
+            network_restricted: false
+            raw_host_shell: true
+        }
+        scope: "repo:read"
+        ttl_s: 300
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(ext_unsandboxed, 3600)) == .Err(.UnsandboxedWorkerDenied)
+
+    let ext_long_ttl = ce_net_core.governor.DelegationRequest {
+        owner_id: "owner.leif"
+        issuer_role: .TrustedBossCeo
+        issuer_owner_id: "owner.leif"
+        target_role: .UntrustedExternal
+        target_isolation: strict_worker_isolation()
+        scope: "repo:read"
+        ttl_s: 9999
+        has_owner_personal_sig: false
+    }
+    assert (try ce_net_core.governor.authorize_delegation(ext_long_ttl, 3600)) == .Err(.ExcessiveTtl)
+}
+
+test "security audit: cap hex case-insensitivity and token_id whitespace/control-char revocation bypass" {
+    let pk_b_upper = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    let parent = ce_net_core.cap.CapToken {
+        token_id: "tok-root"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:*"]
+        issued_at_s: 1000
+        expires_at_s: 2000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+    let child_upper = ce_net_core.cap.CapToken {
+        token_id: "tok-child"
+        issuer_pk_hex: pk_b_upper
+        subject_pk_hex: pk_c()
+        scopes: ["net.scale:read"]
+        issued_at_s: 1100
+        expires_at_s: 1900
+        parent_id: "tok-root"
+        sig_hex: sig_ok()
+    }
+    // Same 32-byte key in uppercase hex must pass attenuation
+    assert (try ce_net_core.cap.verify_attenuation(parent, child_upper, 1500)).is_ok()
+
+    // Leading/trailing whitespace or control char in token_id cannot bypass revocation
+    let padded_tok = ce_net_core.cap.CapToken {
+        token_id: " tok-root"
+        issuer_pk_hex: pk_a()
+        subject_pk_hex: pk_b()
+        scopes: ["net.scale:*"]
+        issued_at_s: 1000
+        expires_at_s: 2000
+        parent_id: ""
+        sig_hex: sig_ok()
+    }
+    assert ce_net_core.cap.is_revoked(" tok-root", ["tok-root"])
+    assert (try padded_tok.validate_envelope(1500)) == .Err(.EmptyTokenId)
+    assert !ce_net_core.cap.verify_chain([padded_tok], ["tok-root"], "net.scale:read", 1500)
+}
+
+test "security audit: integrity nonce whitespace, router host/port validation, and wire key traversal" {
+    // Nonce with whitespace/control chars must not bypass seen_nonces replay check
+    assert !ce_net_core.integrity.is_fresh_request(" nonce-1", ["nonce-1"], 1500, 1500, 300)
+    assert !ce_net_core.integrity.is_fresh_request("nonce-1\n", ["nonce-1"], 1500, 1500, 300)
+    assert !ce_net_core.integrity.is_fresh_request("nonce-2\u{0000}", ["nonce-1"], 1500, 1500, 300)
+
+    // Router rejects malformed mesh hosts (bad port, double dot, trailing colon) and dedups case-insensitively
+    let bad_hosts = [":8080", "node:", "node:99999", "node:abc", "a..b:443"]
+    let dec_denied = ce_net_core.router.resolve_route("ce://foreman", bad_hosts)
+    assert !dec_denied.allowed
+    assert dec_denied.reason == "no_mesh_host"
+
+    let dec_mkt = ce_net_core.router.resolve_route("ce://market", ["MARKET.CE-NET.COM"])
+    assert dec_mkt.allowed
+    assert dec_mkt.target_host == "market.ce-net.com"
+    assert dec_mkt.fallback_hosts.is_empty()
+
+    // Wire StateRecord rejects leading/trailing slash, double slash, and dot segments
+    let rec_dot = ce_net_core.wire.StateRecord {
+        namespace_key: "ns/./sub"
+        record_key: "k1"
+        version: 1
+        value_json: "{}"
+        owner_pk_hex: pk_a()
+        updated_at_s: 1500
+    }
+    assert (try rec_dot.validate()) == .Err(.InvalidStateKey)
+
+    let rec_abs = ce_net_core.wire.StateRecord {
+        namespace_key: "/etc/passwd"
+        record_key: "k1"
+        version: 1
+        value_json: "{}"
+        owner_pk_hex: pk_a()
+        updated_at_s: 1500
+    }
+    assert (try rec_abs.validate()) == .Err(.InvalidStateKey)
+
+    let rec_dbl = ce_net_core.wire.StateRecord {
+        namespace_key: "ns"
+        record_key: "a//b"
+        version: 1
+        value_json: "{}"
+        owner_pk_hex: pk_a()
+        updated_at_s: 1500
+    }
+    assert (try rec_dbl.validate()) == .Err(.InvalidStateKey)
+
+    // Wire CellCallReq rejects control characters in request_id
+    let req_ctrl = ce_net_core.wire.CellCallReq {
+        version: ce_net_core.wire.WIRE_VERSION
+        request_id: "req-1\r\n"
+        target_uri: "ce://cell/state.store/get"
+        cap_token_id: "tok-1"
+        caller_pk_hex: pk_a()
+        payload_json: "{}"
+        sent_at_s: 1500
+    }
+    assert (try req_ctrl.validate()) == .Err(.EmptyRequestId)
+}

@@ -42,37 +42,56 @@ pub enum GovError {
     InvalidScope
 }
 
-/// Returns true iff `scope` is one of the owner's personal-signature lock scopes
-/// (`money:payout`, `legal:contract`, `data:delete_permanent`, `comms:external_send`)
-/// or a wildcard scope (`*:*`, `*`, or domain wildcards covering those locks).
-pub fn is_personal_lock_scope(scope: str) -> bool {
-    scope == "money:payout"
-        || scope == "legal:contract"
-        || scope == "data:delete_permanent"
-        || scope == "comms:external_send"
-        || scope == "*:*"
-        || scope == "*"
-        || scope == "money:*"
-        || scope == "legal:*"
-        || scope == "data:*"
-        || scope == "comms:*"
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
 }
 
-priv fn is_ascii_whitespace(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+priv fn ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        buf.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    buf.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Returns true iff `scope` is one of the owner's personal-signature lock scopes
+/// (`money:payout`, `legal:contract`, `data:delete_permanent`, `comms:external_send`),
+/// any sub-scope beneath them, or a wildcard scope (`*:*`, `*`, `*:...`, or domain wildcards).
+/// Case-insensitive and whitespace-trimmed so uppercase/padded variants cannot bypass the lock.
+pub fn is_personal_lock_scope(scope: str) -> bool {
+    let low = ascii_lower_str(scope.trim())
+    low == "money:payout"
+        || low.starts_with("money:payout:")
+        || low == "legal:contract"
+        || low.starts_with("legal:contract:")
+        || low == "data:delete_permanent"
+        || low.starts_with("data:delete_permanent:")
+        || low == "comms:external_send"
+        || low.starts_with("comms:external_send:")
+        || low == "*:*"
+        || low == "*"
+        || low.starts_with("*:")
+        || low == "money:*"
+        || low == "legal:*"
+        || low == "data:*"
+        || low == "comms:*"
 }
 
 priv fn is_valid_gov_scope(scope: str) -> bool {
     if scope.is_empty() {
         return false
     }
-    if scope.starts_with(":") || scope.ends_with(":") {
+    if scope.starts_with(":") || scope.ends_with(":") || scope.contains("::") {
         return false
     }
     let has_colon = false
     for i in 0..scope.len() {
         let b = scope.byte(i)
-        if is_ascii_whitespace(b) {
+        if b <= 32 || b == 127 {
             return false
         }
         if b == 58 {
@@ -87,10 +106,12 @@ priv fn is_valid_gov_scope(scope: str) -> bool {
 /// Enforces:
 /// 1. Owner boundary isolation (`owner_id` non-empty and `issuer_owner_id == owner_id`).
 /// 2. Only `OwnerRoot` or `TrustedBossCeo` may mint/delegate capabilities.
-/// 3. `IsolatedWorker` targets must be sandboxed, fs-root-scoped, and have no raw host shell.
-/// 4. Personal-signature lock scopes require `OwnerRoot` with `has_owner_personal_sig == true`.
-/// 5. Positive TTL, bounded by `max_worker_ttl_s` for `IsolatedWorker` targets.
-/// 6. Non-empty, whitespace-free `domain:action` scope containing `:`.
+/// 3. `IsolatedWorker` and `UntrustedExternal` targets must be sandboxed, fs-root-scoped,
+///    and have no raw host shell.
+/// 4. Personal-signature lock scopes (case-insensitive, including sub-scopes & wildcards)
+///    require `OwnerRoot` with `has_owner_personal_sig == true`.
+/// 5. Positive TTL, bounded by `max_worker_ttl_s` for `IsolatedWorker` and `UntrustedExternal`.
+/// 6. Non-empty, control/whitespace-free `domain:action` scope containing `:` with no empty segments.
 pub fn authorize_delegation(req: DelegationRequest, max_worker_ttl_s: u64) -> bool fails { GovError } {
     if req.owner_id.trim().is_empty() || req.issuer_owner_id != req.owner_id {
         fail .CrossOwnerDenied
@@ -102,7 +123,8 @@ pub fn authorize_delegation(req: DelegationRequest, max_worker_ttl_s: u64) -> bo
         _ => fail .WorkerCannotMint
     }
 
-    if req.target_role == .IsolatedWorker {
+    let is_restricted_target = req.target_role == .IsolatedWorker || req.target_role == .UntrustedExternal
+    if is_restricted_target {
         if !req.target_isolation.sandboxed
             || !req.target_isolation.fs_root_scoped
             || req.target_isolation.raw_host_shell
@@ -117,7 +139,7 @@ pub fn authorize_delegation(req: DelegationRequest, max_worker_ttl_s: u64) -> bo
         }
     }
 
-    if req.ttl_s == 0 || (req.target_role == .IsolatedWorker && req.ttl_s > max_worker_ttl_s) {
+    if req.ttl_s == 0 || (is_restricted_target && req.ttl_s > max_worker_ttl_s) {
         fail .ExcessiveTtl
     }
 

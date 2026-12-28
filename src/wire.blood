@@ -58,8 +58,18 @@ pub struct StateRecord {
     pub updated_at_s: u64
 }
 
+priv fn has_ctrl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn validate_key_part(s: str) -> bool {
-    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
+    if s.is_empty() || s.starts_with("/") || s.ends_with("/") || s.contains("//") || s.contains("..") {
         return false
     }
     for i in 0..s.len() {
@@ -72,6 +82,13 @@ priv fn validate_key_part(s: str) -> bool {
             return false
         }
     }
+    let parts = s.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
     true
 }
 
@@ -80,7 +97,7 @@ pub fn CellCallReq.validate(req: CellCallReq) fails { WireError } {
     if req.version != WIRE_VERSION {
         fail .UnsupportedVersion
     }
-    if req.request_id.trim().is_empty() {
+    if req.request_id.is_empty() || has_ctrl_or_space(req.request_id) {
         fail .EmptyRequestId
     }
     let parsed = ce_net_core.uri.parse_uri(req.target_uri) catch {
@@ -144,7 +161,7 @@ pub fn CellCallResp.validate(resp: CellCallResp) fails { WireError } {
     if resp.version != WIRE_VERSION {
         fail .UnsupportedVersion
     }
-    if resp.request_id.trim().is_empty() {
+    if resp.request_id.is_empty() || has_ctrl_or_space(resp.request_id) {
         fail .EmptyRequestId
     }
     if resp.ok && resp.error.is_some() {

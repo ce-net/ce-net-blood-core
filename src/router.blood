@@ -35,22 +35,68 @@ pub struct RouteDecision {
     pub reason: str
 }
 
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_valid_port(port_str: view str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5 {
+        return false
+    }
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    let p = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    p >= 1 && p <= 65535
+}
+
 priv fn is_valid_mesh_host(h: str) -> bool {
     if h.is_empty() {
         return false
     }
-    let first = h.byte(0)
-    let last = h.byte(h.len() - 1)
+    let colon_idx = h.find(":") catch { NotFound { .. } => h.len() }
+    let host_part = h[0..colon_idx]
+    if host_part.is_empty() {
+        return false
+    }
+    let first = host_part.byte(0)
+    let last = host_part.byte(host_part.len() - 1)
     if first == 46 || first == 45 || last == 46 || last == 45 {
         return false
     }
-    for i in 0..h.len() {
-        let b = h.byte(i)
+    let prev_dot = false
+    for i in 0..host_part.len() {
+        let b = host_part.byte(i)
         let is_lower = b >= 97 && b <= 122
         let is_upper = b >= 65 && b <= 90
         let is_digit = b >= 48 && b <= 57
-        let ok = is_lower || is_upper || is_digit || b == 46 || b == 45 || b == 95 || b == 58
+        let ok = is_lower || is_upper || is_digit || b == 46 || b == 45 || b == 95
         if !ok {
+            return false
+        }
+        if b == 46 && prev_dot {
+            return false
+        }
+        prev_dot = b == 46
+    }
+    if colon_idx < h.len() {
+        let port_part = h[colon_idx + 1..h.len()]
+        if !is_valid_port(port_part) {
             return false
         }
     }
@@ -60,7 +106,7 @@ priv fn is_valid_mesh_host(h: str) -> bool {
 priv fn collect_valid_hosts(mesh_hosts: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..mesh_hosts.len() {
-        let h = mesh_hosts[i].trim()
+        let h = ascii_lower_str(mesh_hosts[i].trim())
         if !is_valid_mesh_host(h) {
             continue
         }
