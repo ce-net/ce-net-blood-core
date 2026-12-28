@@ -742,3 +742,537 @@ test "integrity replay protection accepts fresh nonces and rejects replayed, sta
     // Excessive future clock skew (>60s) rejected
     assert !ce_net_core.integrity.is_fresh_request("nonce-future", seen, 5061, 5000, 300)
 }
+
+
+// ============================================================================
+// v0.3.0: CE-Net Capability Graph & Open Contribution / Trust System Tests
+// ============================================================================
+
+priv fn pk_e() -> str {
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+}
+
+priv fn sample_graph_nodes() -> Vec<ce_net_core.graph.CapNode> {
+    [
+        ce_net_core.graph.CapNode {
+            id: "app.dashboard"
+            uri: "ce://app/dashboard"
+            kind: "app"
+            publisher_pk_hex: pk_a()
+            trust_score: 70
+        },
+        ce_net_core.graph.CapNode {
+            id: "svc.auth"
+            uri: "ce://svc/auth"
+            kind: "service"
+            publisher_pk_hex: pk_b()
+            trust_score: 95
+        },
+        ce_net_core.graph.CapNode {
+            id: "svc.metrics"
+            uri: "ce://svc/metrics"
+            kind: "service"
+            publisher_pk_hex: pk_b()
+            trust_score: 80
+        },
+        ce_net_core.graph.CapNode {
+            id: "cap.kv.primary"
+            uri: "ce://cap/kv-primary"
+            kind: "storage"
+            publisher_pk_hex: pk_c()
+            trust_score: 90
+        },
+        ce_net_core.graph.CapNode {
+            id: "cap.kv.community"
+            uri: "ce://cap/kv-community"
+            kind: "storage"
+            publisher_pk_hex: pk_d()
+            trust_score: 60
+        },
+        ce_net_core.graph.CapNode {
+            id: "cap.kv.untrusted"
+            uri: "ce://cap/kv-untrusted"
+            kind: "storage"
+            publisher_pk_hex: pk_e()
+            trust_score: 20
+        },
+        ce_net_core.graph.CapNode {
+            id: "cap.crypto"
+            uri: "ce://cap/crypto"
+            kind: "core"
+            publisher_pk_hex: pk_a()
+            trust_score: 100
+        },
+    ]
+}
+
+test "graph multi-parent DAG find_dependencies deduplicates diamond nodes and ignores non-dependency edges" {
+    let nodes = sample_graph_nodes()
+    // Multi-parent diamond: app.dashboard -> svc.auth & svc.metrics; BOTH depend on cap.kv.primary;
+    // cap.kv.primary & svc.auth both depend on cap.crypto.
+    // Plus cross-links: replaces, provides, delegates_to (must not be followed by find_dependencies).
+    let edges: Vec<ce_net_core.graph.CapEdge> = [
+        ce_net_core.graph.CapEdge {
+            from_id: "app.dashboard"
+            to_id: "svc.auth"
+            relation: "depends_on"
+            required_scope: "auth.session:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "app.dashboard"
+            to_id: "svc.metrics"
+            relation: "depends_on"
+            required_scope: "metrics.read:all"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "svc.auth"
+            to_id: "cap.kv.primary"
+            relation: "depends_on"
+            required_scope: "state.store:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "svc.metrics"
+            to_id: "cap.kv.primary"
+            relation: "depends_on"
+            required_scope: "state.store:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "svc.auth"
+            to_id: "cap.crypto"
+            relation: "depends_on"
+            required_scope: "crypto.ed25519:verify"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "cap.kv.primary"
+            to_id: "cap.crypto"
+            relation: "depends_on"
+            required_scope: "crypto.blake3:hash"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "cap.kv.primary"
+            to_id: "cap.kv.community"
+            relation: "replaces"
+            required_scope: "state.store:*"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "app.dashboard"
+            to_id: "cap.kv.untrusted"
+            relation: "delegates_to"
+            required_scope: "state.store:read"
+        },
+    ]
+
+    assert !ce_net_core.graph.has_cycle(nodes, edges)
+
+    let deps = ce_net_core.graph.find_dependencies(nodes, edges, "app.dashboard")
+    // Exactly 4 unique reachable dependencies (no duplicates from diamond, no replaces/delegates_to)
+    assert deps.len() == 4
+    assert deps.contains("svc.auth")
+    assert deps.contains("svc.metrics")
+    assert deps.contains("cap.kv.primary")
+    assert deps.contains("cap.crypto")
+    assert !deps.contains("app.dashboard")
+    assert !deps.contains("cap.kv.community")
+    assert !deps.contains("cap.kv.untrusted")
+
+    // Unknown start_id returns empty
+    let missing = ce_net_core.graph.find_dependencies(nodes, edges, "does.not.exist")
+    assert missing.is_empty()
+}
+
+test "graph cycle detection and cycle-safe dependency traversal" {
+    let nodes: Vec<ce_net_core.graph.CapNode> = [
+        ce_net_core.graph.CapNode {
+            id: "a"
+            uri: "ce://cap/a"
+            kind: "cap"
+            publisher_pk_hex: pk_a()
+            trust_score: 50
+        },
+        ce_net_core.graph.CapNode {
+            id: "b"
+            uri: "ce://cap/b"
+            kind: "cap"
+            publisher_pk_hex: pk_a()
+            trust_score: 50
+        },
+        ce_net_core.graph.CapNode {
+            id: "c"
+            uri: "ce://cap/c"
+            kind: "cap"
+            publisher_pk_hex: pk_a()
+            trust_score: 50
+        },
+        ce_net_core.graph.CapNode {
+            id: "d"
+            uri: "ce://cap/d"
+            kind: "cap"
+            publisher_pk_hex: pk_a()
+            trust_score: 50
+        },
+    ]
+
+    // Empty edges -> no cycle
+    let no_edges: Vec<ce_net_core.graph.CapEdge> = []
+    assert !ce_net_core.graph.has_cycle(nodes, no_edges)
+
+    // Parallel edges in same direction (multi-relation DAG) -> no cycle
+    let parallel_edges: Vec<ce_net_core.graph.CapEdge> = [
+        ce_net_core.graph.CapEdge {
+            from_id: "a"
+            to_id: "b"
+            relation: "depends_on"
+            required_scope: "s:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "a"
+            to_id: "b"
+            relation: "delegates_to"
+            required_scope: "s:read"
+        },
+    ]
+    assert !ce_net_core.graph.has_cycle(nodes, parallel_edges)
+
+    // Self-loop -> cycle
+    let self_loop: Vec<ce_net_core.graph.CapEdge> = [
+        ce_net_core.graph.CapEdge {
+            from_id: "a"
+            to_id: "a"
+            relation: "depends_on"
+            required_scope: "s:read"
+        },
+    ]
+    assert ce_net_core.graph.has_cycle(nodes, self_loop)
+    let self_deps = ce_net_core.graph.find_dependencies(nodes, self_loop, "a")
+    assert self_deps.is_empty()
+
+    // 3-node cycle a -> b -> c -> a with separate acyclic node d -> a
+    let cyclic_edges: Vec<ce_net_core.graph.CapEdge> = [
+        ce_net_core.graph.CapEdge {
+            from_id: "d"
+            to_id: "a"
+            relation: "depends_on"
+            required_scope: "s:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "a"
+            to_id: "b"
+            relation: "depends_on"
+            required_scope: "s:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "b"
+            to_id: "c"
+            relation: "depends_on"
+            required_scope: "s:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "c"
+            to_id: "a"
+            relation: "depends_on"
+            required_scope: "s:read"
+        },
+    ]
+    assert ce_net_core.graph.has_cycle(nodes, cyclic_edges)
+
+    // BFS terminates cleanly on cycle and returns all reachable nodes without looping
+    let cyc_deps = ce_net_core.graph.find_dependencies(nodes, cyclic_edges, "a")
+    assert cyc_deps.len() == 2
+    assert cyc_deps.contains("b")
+    assert cyc_deps.contains("c")
+    assert !cyc_deps.contains("a")
+}
+
+test "graph find_providers ranks by highest trust_score, enforces min_trust, and supports wildcard scopes" {
+    let nodes = sample_graph_nodes()
+    let edges: Vec<ce_net_core.graph.CapEdge> = [
+        ce_net_core.graph.CapEdge {
+            from_id: "cap.kv.untrusted"
+            to_id: "app.dashboard"
+            relation: "provides"
+            required_scope: "state.store:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "cap.kv.community"
+            to_id: "app.dashboard"
+            relation: "provides"
+            required_scope: "state.store:read"
+        },
+        ce_net_core.graph.CapEdge {
+            from_id: "cap.kv.primary"
+            to_id: "app.dashboard"
+            relation: "provides"
+            required_scope: "state.store:*"
+        },
+        // Duplicate provides edge from same provider should not duplicate result
+        ce_net_core.graph.CapEdge {
+            from_id: "cap.kv.primary"
+            to_id: "svc.metrics"
+            relation: "provides"
+            required_scope: "state.store:read"
+        },
+        // Non-provides edge with same scope should be ignored
+        ce_net_core.graph.CapEdge {
+            from_id: "svc.auth"
+            to_id: "cap.kv.primary"
+            relation: "depends_on"
+            required_scope: "state.store:read"
+        },
+    ]
+
+    let providers = ce_net_core.graph.find_providers(nodes, edges, "state.store:read", 50)
+    assert providers.len() == 2
+    assert providers[0].id == "cap.kv.primary"
+    assert providers[0].trust_score == 90
+    assert providers[1].id == "cap.kv.community"
+    assert providers[1].trust_score == 60
+
+    // With min_trust = 0, untrusted node is included last
+    let all_providers = ce_net_core.graph.find_providers(nodes, edges, "state.store:read", 0)
+    assert all_providers.len() == 3
+    assert all_providers[0].id == "cap.kv.primary"
+    assert all_providers[1].id == "cap.kv.community"
+    assert all_providers[2].id == "cap.kv.untrusted"
+
+    // Wildcard provider matches write scope; exact read providers do not
+    let write_providers = ce_net_core.graph.find_providers(nodes, edges, "state.store:write", 50)
+    assert write_providers.len() == 1
+    assert write_providers[0].id == "cap.kv.primary"
+
+    // Empty scope returns empty fail-closed
+    assert ce_net_core.graph.find_providers(nodes, edges, "", 0).is_empty()
+}
+
+test "trust evaluate_trust enforces fail-closed tiers, self-review rejection, dedup, digest match, and revocation" {
+    let audited: Vec<str> = [pk_d()]
+    let digest_wrong = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+    // 1. Valid submission with 0 reviews -> Community
+    let c_zero = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: []
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_zero, audited) == .Community
+
+    // 2. Self-review (even if publisher is in audited_reviewers and mixed-case) is IGNORED
+    let self_audited: Vec<str> = [pk_a()]
+    let c_self = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1000
+            },
+        ]
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_self, self_audited) == .Community
+
+    // 3. Duplicate reviewer PK (same peer twice, mixed case) counts only once -> still Community
+    let c_dup = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_b()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1000
+            },
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1005
+            },
+        ]
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_dup, audited) == .Community
+
+    // 4. Digest-mismatched and non-approved reviews are IGNORED -> still Community
+    let c_mismatch = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_b()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1000
+            },
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_c()
+                content_digest_hex: digest_wrong
+                approved: true
+                reviewed_at_s: 1001
+            },
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_d()
+                content_digest_hex: digest_ok_blake3()
+                approved: false
+                reviewed_at_s: 1002
+            },
+        ]
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_mismatch, audited) == .Community
+
+    // 5. Two distinct approved peer reviews -> Reviewed
+    let c_reviewed = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_b()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1000
+            },
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_c()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1001
+            },
+        ]
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_reviewed, audited) == .Reviewed
+
+    // 6. One approved review from an audited reviewer -> Audited
+    let c_audited = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_d()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1002
+            },
+        ]
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_audited, audited) == .Audited
+
+    // 7. Revoked contribution -> Unverified even with audited approval
+    let c_revoked = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_d()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1002
+            },
+        ]
+        revoked: true
+    }
+    assert ce_net_core.trust.evaluate_trust(c_revoked, audited) == .Unverified
+
+    // 8. Invalid publisher hex, digest hex, or non-ce:// URI -> Unverified
+    let c_bad_pk = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: "not-hex"
+        content_digest_hex: digest_ok_blake3()
+        reviews: []
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_bad_pk, audited) == .Unverified
+
+    let c_bad_digest = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "ce://cap/weather/v1"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: "1234"
+        reviews: []
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_bad_digest, audited) == .Unverified
+
+    let c_bad_uri = ce_net_core.trust.Contribution {
+        cap_id: "cap.weather"
+        ce_uri: "https://example.com/cap"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: []
+        revoked: false
+    }
+    assert ce_net_core.trust.evaluate_trust(c_bad_uri, audited) == .Unverified
+}
+
+test "trust can_auto_execute enforces privilege policy across all TrustTiers" {
+    // Privileged operations: only Audited and Root
+    assert !ce_net_core.trust.can_auto_execute(.Unverified, true)
+    assert !ce_net_core.trust.can_auto_execute(.Community, true)
+    assert !ce_net_core.trust.can_auto_execute(.Reviewed, true)
+    assert ce_net_core.trust.can_auto_execute(.Audited, true)
+    assert ce_net_core.trust.can_auto_execute(.Root, true)
+
+    // Read-only / sandboxed operations: Reviewed, Audited, Root
+    assert !ce_net_core.trust.can_auto_execute(.Unverified, false)
+    assert !ce_net_core.trust.can_auto_execute(.Community, false)
+    assert ce_net_core.trust.can_auto_execute(.Reviewed, false)
+    assert ce_net_core.trust.can_auto_execute(.Audited, false)
+    assert ce_net_core.trust.can_auto_execute(.Root, false)
+}
+
+test "graph and trust types round-trip through std.json" {
+    let node = ce_net_core.graph.CapNode {
+        id: "cap.kv.primary"
+        uri: "ce://cap/kv-primary"
+        kind: "storage"
+        publisher_pk_hex: pk_a()
+        trust_score: 92
+    }
+    let node_json = std.json.encode(node)
+    let node_res = try std.json.decode<ce_net_core.graph.CapNode>(node_json)
+    match node_res {
+        .Ok(node_decoded) => assert node_decoded == node
+        .Err(_) => assert false
+    }
+
+    let contrib = ce_net_core.trust.Contribution {
+        cap_id: "cap.kv.primary"
+        ce_uri: "ce://cap/kv-primary"
+        publisher_pk_hex: pk_a()
+        content_digest_hex: digest_ok_blake3()
+        reviews: [
+            ce_net_core.trust.ReviewAttestation {
+                reviewer_pk_hex: pk_b()
+                content_digest_hex: digest_ok_blake3()
+                approved: true
+                reviewed_at_s: 1700000000
+            },
+        ]
+        revoked: false
+    }
+    let contrib_json = std.json.encode(contrib)
+    let contrib_res = try std.json.decode<ce_net_core.trust.Contribution>(contrib_json)
+    match contrib_res {
+        .Ok(contrib_decoded) => assert contrib_decoded == contrib
+        .Err(_) => assert false
+    }
+}

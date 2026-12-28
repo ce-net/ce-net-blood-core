@@ -1,0 +1,182 @@
+namespace ce_net_core.graph
+
+/// A node in the directed CE-Net capability graph.
+@derive(Eq, std.Json)
+pub struct CapNode {
+    pub id: str
+    pub uri: str
+    pub kind: str
+    pub publisher_pk_hex: str
+    pub trust_score: u32
+}
+
+/// A directed edge in the CE-Net capability graph.
+///
+/// Supports multi-parent DAGs and cross-links via relations such as
+/// `depends_on`, `provides`, `replaces`, and `delegates_to`.
+@derive(Eq, std.Json)
+pub struct CapEdge {
+    pub from_id: str
+    pub to_id: str
+    pub relation: str
+    pub required_scope: str
+}
+
+/// BFS traversal over `depends_on` edges starting from `start_id`.
+///
+/// Returns all reachable dependency node IDs in deterministic BFS order without
+/// duplicating diamond/multi-parent nodes or infinite looping on cycles.
+/// Returns an empty vector if `start_id` is not present in `nodes`.
+pub fn find_dependencies(nodes: [CapNode], edges: [CapEdge], start_id: str) -> Vec<str> {
+    let node_ids: Set<str> = Set.new()
+    for i in 0..nodes.len() {
+        node_ids.insert(nodes[i].id.clone())
+    }
+    if !node_ids.contains(start_id) {
+        return []
+    }
+
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    let deps: Vec<str> = []
+
+    visited.insert(start_id.clone())
+    queue.push(start_id.clone())
+
+    let head: u64 = 0
+    while head < queue.len() {
+        let curr = queue[head].clone()
+        head += 1
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if e.from_id == curr && e.relation == "depends_on" && node_ids.contains(e.to_id) {
+                if !visited.contains(e.to_id) {
+                    visited.insert(e.to_id.clone())
+                    deps.push(e.to_id.clone())
+                    queue.push(e.to_id.clone())
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// Detects whether the directed capability graph contains any cycle across its edges.
+///
+/// Uses Kahn's iterative topological sort over all nodes in `nodes` and all edges
+/// connecting known nodes (including self-loops and disconnected cyclic components).
+pub fn has_cycle(nodes: [CapNode], edges: [CapEdge]) -> bool {
+    let in_degree: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() {
+        let id = nodes[i].id
+        if !in_degree.contains(id) {
+            in_degree.insert(id.clone(), 0)
+        }
+    }
+
+    let unique_count = in_degree.len()
+    if unique_count == 0 {
+        return false
+    }
+
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if in_degree.contains(e.from_id) {
+            if in_degree.lookup(e.to_id) is .Some(cur) {
+                if e.from_id == e.to_id {
+                    return true
+                }
+                in_degree.insert(e.to_id.clone(), cur + 1)
+            }
+        }
+    }
+
+    let queue: Vec<str> = []
+    let keys = in_degree.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if (in_degree.lookup(k) ?? 0) == 0 {
+            queue.push(k.clone())
+        }
+    }
+
+    let head: u64 = 0
+    let visited_count: u64 = 0
+    while head < queue.len() {
+        let curr = queue[head].clone()
+        head += 1
+        visited_count += 1
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if e.from_id == curr {
+                if in_degree.lookup(e.to_id) is .Some(deg) {
+                    if deg > 0 {
+                        let next_deg = deg - 1
+                        in_degree.insert(e.to_id.clone(), next_deg)
+                        if next_deg == 0 {
+                            queue.push(e.to_id.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    visited_count < unique_count
+}
+
+priv fn provider_scope_matches(edge_scope: str, requested_scope: str) -> bool {
+    if requested_scope.is_empty() || edge_scope.is_empty() {
+        return false
+    }
+    if edge_scope == requested_scope {
+        return true
+    }
+    ce_net_core.cap.scope_matches(edge_scope, requested_scope)
+}
+
+/// Finds all nodes that provide `scope` (via a `provides` edge) with `trust_score >= min_trust`,
+/// sorted by highest `trust_score` first (tie-broken by `id` ascending).
+pub fn find_providers(
+    nodes: [CapNode],
+    edges: [CapEdge],
+    scope: str,
+    min_trust: u32,
+) -> Vec<CapNode> {
+    if scope.is_empty() {
+        return []
+    }
+
+    let provider_ids: Set<str> = Set.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.relation == "provides" && provider_scope_matches(e.required_scope, scope) {
+            provider_ids.insert(e.from_id.clone())
+        }
+    }
+
+    let seen: Set<str> = Set.new()
+    let matches: Vec<CapNode> = []
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if provider_ids.contains(n.id) && n.trust_score >= min_trust && !seen.contains(n.id) {
+            seen.insert(n.id.clone())
+            matches.push(n.clone())
+        }
+    }
+
+    matches.sort_by { a, b =>
+        if a.trust_score > b.trust_score {
+            .Less
+        } else if a.trust_score < b.trust_score {
+            .Greater
+        } else if a.id < b.id {
+            .Less
+        } else if a.id > b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    matches
+}
