@@ -1,0 +1,6 @@
+Package {
+    name: "verify_all_4_cores"
+    version: "0.5.0"
+    entry: "verify_all_4_cores.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

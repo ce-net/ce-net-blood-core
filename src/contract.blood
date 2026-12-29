@@ -1,0 +1,187 @@
+namespace ce_net_core.contract
+
+/// Fail-closed protocol contract errors for `ce://` URIs and transport envelopes.
+@derive(Copy, Eq)
+pub enum ContractError {
+    LoopbackHttpLeak
+    RawHttpForbidden
+    InvalidCeUri
+    MissingPqcProof
+    MissingCapToken
+    MissingContentReceipt
+}
+
+/// Wire-level native `ce://` transport envelope binding a canonical `ce://` URI
+/// to post-quantum encryption proof, a capability token identifier, and a 32-byte
+/// content-addressed digest hex receipt.
+@derive(Eq, std.Json)
+pub struct CeTransportEnvelope {
+    pub uri: str
+    pub pqc_encrypted: bool
+    pub cap_token_id: str
+    pub content_digest_hex: str
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn starts_with_at(hay: str, offset: u64, needle: str) -> bool {
+    if offset + needle.len() > hay.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if hay.byte(offset + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_ctrl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+/// If `low` (already trimmed and ASCII-lowercased) starts with a loopback router
+/// wrapper on port `7780`, returns the byte offset immediately after `:7780`.
+priv fn loopback_router_prefix_end(low: str) -> Option<u64> {
+    let pos: u64 = 0
+    if starts_with_at(low, pos, "ce://web/") {
+        pos += 9
+        if starts_with_at(low, pos, "https://") {
+            pos += 8
+        } else if starts_with_at(low, pos, "http://") {
+            pos += 7
+        } else if starts_with_at(low, pos, "https/") {
+            pos += 6
+        } else if starts_with_at(low, pos, "http/") {
+            pos += 5
+        }
+    } else if starts_with_at(low, pos, "ce://") {
+        pos += 5
+    } else if starts_with_at(low, pos, "https://") {
+        pos += 8
+    } else if starts_with_at(low, pos, "http://") {
+        pos += 7
+    }
+
+    if starts_with_at(low, pos, "127.0.0.1:7780") {
+        pos += 14
+    } else if starts_with_at(low, pos, "localhost:7780") {
+        pos += 14
+    } else if starts_with_at(low, pos, "[::1]:7780") {
+        pos += 10
+    } else {
+        return .None
+    }
+
+    if pos < low.len() {
+        let next = low.byte(pos)
+        if next != 47 && next != 63 && next != 35 {
+            return .None
+        }
+    }
+    .Some(pos)
+}
+
+/// Returns true iff `raw` is a leaked internal loopback router URL on port `7780`
+/// (case-insensitive), such as:
+/// - `http://127.0.0.1:7780/ce/...`
+/// - `http://127.0.0.1:7780/app/...`
+/// - `http://localhost:7780/...`
+/// - `ce://web/127.0.0.1:7780/...`
+/// - `ce://web/http/127.0.0.1:7780/...`
+/// - bare `127.0.0.1:7780/...` or `localhost:7780/...`
+pub fn is_loopback_router_leak(raw: str) -> bool {
+    let low = ascii_lower_str(raw.trim())
+    loopback_router_prefix_end(low).is_some()
+}
+
+/// Enforce the native `ce://` URI contract (fail-closed).
+///
+/// Hard-rejects loopback router leaks (`LoopbackHttpLeak`) and raw `http://` / `https://`
+/// URLs (`RawHttpForbidden`), returning the canonical `ce://...` URI via
+/// `ce_net_core.uri.canonicalize`.
+pub fn enforce_native_ce_uri(raw: str) -> str fails { ContractError } {
+    let trimmed = raw.trim()
+    if is_loopback_router_leak(trimmed) {
+        fail .LoopbackHttpLeak
+    }
+    let low = ascii_lower_str(trimmed)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        fail .RawHttpForbidden
+    }
+    ce_net_core.uri.canonicalize(trimmed) catch {
+        _ => fail .InvalidCeUri
+    }
+}
+
+/// Deterministically rewrite a loopback router leak (`127.0.0.1:7780/ce/<slug>`,
+/// `http://127.0.0.1:7780/ce/<slug>`, `ce://web/127.0.0.1:7780/ce/<slug>`,
+/// `ce://web/http/127.0.0.1:7780/ce/<slug>`, or `/app/<slug>` variants)
+/// into pure canonical `ce://<slug>` while preserving clean subpaths.
+///
+/// Already-native `ce://` URIs pass through canonicalized; raw HTTP and other
+/// non-`ce://` URLs are rejected fail-closed.
+pub fn upgrade_router_leak_to_ce(raw: str) -> str fails { ContractError } {
+    let trimmed = raw.trim()
+    let low = ascii_lower_str(trimmed)
+    let .Some(rest_pos) = loopback_router_prefix_end(low) else {
+        return enforce_native_ce_uri(trimmed)?
+    }
+
+    let target_pos: u64 = 0
+    if starts_with_at(low, rest_pos, "/ce/") {
+        target_pos = rest_pos + 4
+    } else if starts_with_at(low, rest_pos, "/app/") {
+        target_pos = rest_pos + 5
+    } else {
+        fail .LoopbackHttpLeak
+    }
+
+    if target_pos >= trimmed.len() {
+        fail .InvalidCeUri
+    }
+
+    let tail = trimmed[target_pos..trimmed.len()]
+    let candidate = "ce://$tail"
+    enforce_native_ce_uri(candidate)?
+}
+
+/// Verify a `CeTransportEnvelope` against the formal `ce://` protocol contract (fail-closed).
+///
+/// Enforces:
+/// 1. Native `ce://` URI (`enforce_native_ce_uri`).
+/// 2. Post-quantum encryption proof (`pqc_encrypted == true`).
+/// 3. Non-empty `cap_token_id` with no whitespace or control characters.
+/// 4. Valid 64-hex-character (32-byte) `content_digest_hex`.
+pub fn verify_contract_envelope(env: CeTransportEnvelope) -> bool fails { ContractError } {
+    let _ = enforce_native_ce_uri(env.uri)?
+    if !env.pqc_encrypted {
+        fail .MissingPqcProof
+    }
+    if env.cap_token_id.is_empty() || has_ctrl_or_space(env.cap_token_id) {
+        fail .MissingCapToken
+    }
+    if !ce_net_core.cap.is_valid_hex(env.content_digest_hex, 64) {
+        fail .MissingContentReceipt
+    }
+    true
+}

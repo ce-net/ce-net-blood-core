@@ -1,0 +1,603 @@
+namespace verify_all_4_cores
+
+/// Specification of one CE-Net Blood core repository and package name.
+@derive(Eq)
+pub struct CoreSpec {
+    pub repo: str
+    pub pkg: str
+}
+
+/// Parsed CLI configuration for the 4-core Blood verifier.
+@derive(Eq)
+pub struct CliOptions {
+    pub dev_root: str
+    pub blood_bin: str
+    pub build_staticlib: bool
+    pub out_dir: str
+    pub target: str
+    pub show_help: bool
+}
+
+/// Errors returned while parsing CLI arguments.
+@derive(Copy, Eq)
+pub enum ArgError {
+    MissingValue
+    UnknownOption
+}
+
+/// Verification outcome for a single CE-Net Blood core.
+@derive(Eq)
+pub struct CoreOutcome {
+    pub repo: str
+    pub test_status: str
+    pub check_status: str
+    pub lint_status: str
+    pub build_status: str
+    pub overall_status: str
+    pub passed_count: u64
+    pub executed_count: u64
+    pub ok: bool
+}
+
+/// Canonical list of all 4 CE-Net Blood cores.
+pub fn core_specs() -> Vec<CoreSpec> {
+    [
+        CoreSpec { repo: "ce-net-blood-core", pkg: "ce_net_core" }
+        CoreSpec { repo: "ce-net-distributed-host", pkg: "ce_net_distributed_host" }
+        CoreSpec { repo: "ce-market-commerce-blood", pkg: "ce_market_commerce" }
+        CoreSpec { repo: "browser-blood-core", pkg: "browser_blood_core" }
+    ]
+}
+
+/// Usage help text for the pure Blood 4-core verifier.
+pub fn usage_text() -> str {
+    let out = "Usage: blood run -- [OPTIONS]\n\n"
+    out.push("Pure Blood v0.0.23 unified verifier for all 4 CE-Net Blood cores.\n")
+    out.push("Runs `blood test --engine vm`, `blood check`, and `blood lint` across:\n")
+    out.push("  1. ce-net-blood-core         (ce_net_core)\n")
+    out.push("  2. ce-net-distributed-host   (ce_net_distributed_host)\n")
+    out.push("  3. ce-market-commerce-blood  (ce_market_commerce)\n")
+    out.push("  4. browser-blood-core        (browser_blood_core)\n\n")
+    out.push("Options:\n")
+    out.push("  --dev-root DIR       Parent directory containing the 4 repos (default: auto-detected)\n")
+    out.push("  --blood-bin PATH     Path to blood CLI binary (default: $$BLOOD_BIN or \"blood\")\n")
+    out.push("  --build-staticlib    Also build C-ABI staticlib (.a) and C header (.h) per core\n")
+    out.push("  --out-dir DIR        Output directory for --build-staticlib (default: <dev-root>/dist/blood-4-cores)\n")
+    out.push("  --target TRIPLE      Optional target triple passed to `blood build --target`\n")
+    out.push("  -h, --help           Show this help message\n")
+    out
+}
+
+/// Parse CLI arguments into `CliOptions` without side effects.
+pub fn parse_cli_args(
+    args: [str],
+    default_dev_root: str,
+    default_blood_bin: str,
+    default_target: str,
+) -> CliOptions fails { ArgError } {
+    let dev_root = default_dev_root.clone()
+    let blood_bin = default_blood_bin.clone()
+    let build_staticlib = false
+    let out_dir = ""
+    let target = default_target.clone()
+    let show_help = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--dev-root" {
+            if i + 1 >= args.len() {
+                fail .MissingValue
+            }
+            dev_root = args[i + 1].clone()
+            i += 2
+        } else if arg == "--blood-bin" {
+            if i + 1 >= args.len() {
+                fail .MissingValue
+            }
+            blood_bin = args[i + 1].clone()
+            i += 2
+        } else if arg == "--build-staticlib" {
+            build_staticlib = true
+            i += 1
+        } else if arg == "--out-dir" {
+            if i + 1 >= args.len() {
+                fail .MissingValue
+            }
+            out_dir = args[i + 1].clone()
+            i += 2
+        } else if arg == "--target" {
+            if i + 1 >= args.len() {
+                fail .MissingValue
+            }
+            target = args[i + 1].clone()
+            i += 2
+        } else if arg == "-h" || arg == "--help" {
+            show_help = true
+            i += 1
+        } else {
+            fail .UnknownOption
+        }
+    }
+
+    if build_staticlib && out_dir.is_empty() {
+        out_dir = std.path.join(dev_root, "dist/blood-4-cores")
+    }
+
+    CliOptions {
+        dev_root: move dev_root
+        blood_bin: move blood_bin
+        build_staticlib: build_staticlib
+        out_dir: move out_dir
+        target: move target
+        show_help: show_help
+    }
+}
+
+/// Extract the unsigned integer immediately following the last occurrence of `marker` in `text`.
+pub fn extract_u64_after(text: str, marker: str) -> Option<u64> {
+    if marker.is_empty() || text.len() < marker.len() {
+        return .None
+    }
+    let last_pos: Option<u64> = .None
+    let search_from: u64 = 0
+    while search_from + marker.len() <= text.len() {
+        let found = text.find_from(marker, search_from) catch {
+            NotFound { .. } => break
+        }
+        last_pos = .Some(found)
+        search_from = found + 1
+    }
+    let .Some(idx) = last_pos else {
+        return .None
+    }
+    let start = idx + marker.len()
+    let end = start
+    while end < text.len() {
+        let b = text.byte(end)
+        if b >= 48 && b <= 57 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end == start {
+        return .None
+    }
+    let digits = text[start..end]
+    let parsed = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+/// Extract lint findings count from `blood lint` output (e.g. `ok: 0 lint findings`).
+pub fn extract_lint_findings(text: str) -> Option<u64> {
+    let lines = text.lines()
+    let found: Option<u64> = .None
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.contains("lint findings") {
+            let num = extract_u64_after(line, "ok: ")
+            if num.is_some() {
+                found = num
+            }
+        }
+    }
+    found
+}
+
+/// Pad `s` on the right with ASCII spaces up to `width` bytes.
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+/// Format an aligned table row using `" | "` column separators.
+pub fn format_table_row(cols: [str], widths: [u64]) -> str {
+    let out = ""
+    let count = if cols.len() < widths.len() { cols.len() } else { widths.len() }
+    for i in 0..count {
+        if i > 0 {
+            out.push(" | ")
+        }
+        out.push(pad_right(cols[i], widths[i]))
+    }
+    out
+}
+
+/// Format the final single-line verification summary.
+pub fn format_summary_line(
+    cores_passed: u64,
+    total_cores: u64,
+    total_passed: u64,
+    total_executed: u64,
+) -> str {
+    "SUMMARY: $cores_passed/$total_cores cores passed | $total_passed/$total_executed VM tests passed"
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed writing to stdout")
+    }
+}
+
+priv fn exit_is_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+priv fn combined_output(out: std.sys.Output) -> str {
+    if out.stdout.is_empty() {
+        return out.stderr.clone()
+    }
+    if out.stderr.is_empty() {
+        return out.stdout.clone()
+    }
+    "${out.stdout}\n${out.stderr}"
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_cmd(program: str, move args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn detect_dev_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("CE_DEV_ROOT") is .Some(env_root) {
+        let trimmed = env_root.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+
+    let candidates: Vec<str> = [".", "..", "../..", "../../.."]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed_home = home.trim()
+        if !trimmed_home.is_empty() {
+            candidates.push(std.path.join(trimmed_home, "dev"))
+        }
+    }
+
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        let probe = std.path.join(std.path.join(cand, "ce-net-blood-core"), "package.blood")
+        if path_exists(probe) {
+            return cand.clone()
+        }
+    }
+    "."
+}
+
+priv fn verify_one_core(spec: CoreSpec, cfg: CliOptions) -> CoreOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let repo_dir = std.path.join(cfg.dev_root, spec.repo)
+    let manifest = std.path.join(repo_dir, "package.blood")
+    if !path_exists(manifest) {
+        std.sys.Stdio.eprintln("[FAIL] ${spec.repo}: repository or package.blood missing at $repo_dir")
+        return CoreOutcome {
+            repo: spec.repo.clone()
+            test_status: "MISSING"
+            check_status: "MISSING"
+            lint_status: "MISSING"
+            build_status: "MISSING"
+            overall_status: "FAIL"
+            passed_count: 0
+            executed_count: 0
+            ok: false
+        }
+    }
+
+    let core_ok = true
+    let passed_count: u64 = 0
+    let executed_count: u64 = 0
+
+    // 1. blood test --engine vm
+    let test_status = "FAIL"
+    let test_res = try run_cmd(cfg.blood_bin, ["test", "--engine", "vm"], repo_dir)
+    match test_res {
+        .Ok(out) => {
+            let text = combined_output(out)
+            let p_opt = extract_u64_after(text, "passed=")
+            let e_opt = extract_u64_after(text, "executed=")
+            if p_opt is .Some(p) && e_opt is .Some(e) {
+                passed_count = p
+                executed_count = e
+                if exit_is_ok(out.status) {
+                    test_status = "PASS ($p/$e)"
+                } else {
+                    test_status = "FAIL ($p/$e)"
+                }
+            } else if exit_is_ok(out.status) {
+                test_status = "PASS"
+            }
+            if !exit_is_ok(out.status) {
+                core_ok = false
+                std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: blood test --engine vm ===")
+                std.sys.Stdio.eprintln(text)
+            }
+        }
+        .Err(_) => {
+            core_ok = false
+            std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: failed to spawn blood test ===")
+        }
+    }
+
+    // 2. blood check
+    let check_status = "FAIL"
+    let check_res = try run_cmd(cfg.blood_bin, ["check"], repo_dir)
+    match check_res {
+        .Ok(out) => {
+            if exit_is_ok(out.status) {
+                check_status = "PASS"
+            } else {
+                core_ok = false
+                std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: blood check ===")
+                std.sys.Stdio.eprintln(combined_output(out))
+            }
+        }
+        .Err(_) => {
+            core_ok = false
+            std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: failed to spawn blood check ===")
+        }
+    }
+
+    // 3. blood lint
+    let lint_status = "FAIL"
+    let lint_res = try run_cmd(cfg.blood_bin, ["lint"], repo_dir)
+    match lint_res {
+        .Ok(out) => {
+            let text = combined_output(out)
+            if exit_is_ok(out.status) {
+                if extract_lint_findings(text) is .Some(n) {
+                    lint_status = "PASS ($n)"
+                } else {
+                    lint_status = "PASS"
+                }
+            } else {
+                core_ok = false
+                std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: blood lint ===")
+                std.sys.Stdio.eprintln(text)
+            }
+        }
+        .Err(_) => {
+            core_ok = false
+            std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: failed to spawn blood lint ===")
+        }
+    }
+
+    // 4. Optional: blood build staticlib + C header
+    let build_status = "SKIP"
+    if cfg.build_staticlib {
+        let out_lib = std.path.join(std.path.join(cfg.out_dir, "lib"), "lib${spec.pkg}.a")
+        let out_hdr = std.path.join(std.path.join(cfg.out_dir, "include"), "${spec.pkg}.h")
+        let b_args: Vec<str> = [
+            "build",
+            spec.pkg.clone(),
+            "--release",
+            "--opt",
+            "3",
+            "--emit",
+            "staticlib",
+            "--emit-header",
+            out_hdr.clone(),
+            "-o",
+            out_lib.clone(),
+        ]
+        if !cfg.target.is_empty() {
+            b_args.push("--target")
+            b_args.push(cfg.target.clone())
+        }
+        let build_res = try run_cmd(cfg.blood_bin, move b_args, repo_dir)
+        match build_res {
+            .Ok(out) => {
+                if exit_is_ok(out.status) && path_exists(out_lib) && path_exists(out_hdr) {
+                    build_status = "PASS"
+                } else {
+                    build_status = "FAIL"
+                    core_ok = false
+                    std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: blood build staticlib ===")
+                    std.sys.Stdio.eprintln(combined_output(out))
+                }
+            }
+            .Err(_) => {
+                build_status = "FAIL"
+                core_ok = false
+                std.sys.Stdio.eprintln("=== [FAIL] ${spec.repo}: failed to spawn blood build ===")
+            }
+        }
+    }
+
+    CoreOutcome {
+        repo: spec.repo.clone()
+        test_status: move test_status
+        check_status: move check_status
+        lint_status: move lint_status
+        build_status: move build_status
+        overall_status: if core_ok { "PASS" } else { "FAIL" }
+        passed_count: passed_count
+        executed_count: executed_count
+        ok: core_ok
+    }
+}
+
+priv fn run_verifier() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let default_dev_root = detect_dev_root()
+    let default_blood_bin = match std.sys.Env.var("BLOOD_BIN") {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => "blood"
+    }
+    let default_target = match std.sys.Env.var("BLOOD_TARGET") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+
+    let raw_args = std.os.args()
+    let cfg = parse_cli_args(raw_args, default_dev_root, default_blood_bin, default_target) catch {
+        ArgError.MissingValue => {
+            std.sys.Stdio.eprintln("error: option requires a value")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+        ArgError.UnknownOption => {
+            std.sys.Stdio.eprintln("error: unknown option")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+    }
+
+    if cfg.show_help {
+        write_stdout(usage_text())
+        return 0u8
+    }
+
+    // Probe blood compiler version
+    let ver_res = try run_cmd(cfg.blood_bin, ["--version"], cfg.dev_root)
+    let blood_ver = match ver_res {
+        .Ok(out) if exit_is_ok(out.status) => {
+            let lines = combined_output(out).lines()
+            if lines.len() > 0 { lines[0].trim() } else { "blood" }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("error: blood compiler not found or failed: ${cfg.blood_bin}")
+            return 127u8
+        }
+    }
+
+    write_stdout("CE-Net 4-Core Pure Blood Verification ($blood_ver)\n")
+    write_stdout("Workspace: ${cfg.dev_root}\n")
+    if cfg.build_staticlib {
+        let lib_dir = std.path.join(cfg.out_dir, "lib")
+        let inc_dir = std.path.join(cfg.out_dir, "include")
+        std.sys.Fs.make_dir_all(lib_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to create staticlib directory: $lib_dir")
+                return 1u8
+            }
+        }
+        std.sys.Fs.make_dir_all(inc_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to create header directory: $inc_dir")
+                return 1u8
+            }
+        }
+        write_stdout("Staticlib output: ${cfg.out_dir}\n")
+    }
+    write_stdout("\n")
+
+    let specs = core_specs()
+    let outcomes: Vec<CoreOutcome> = []
+    let total_passed: u64 = 0
+    let total_executed: u64 = 0
+    let cores_passed: u64 = 0
+
+    for i in 0..specs.len() {
+        let res = verify_one_core(specs[i], cfg)
+        total_passed += res.passed_count
+        total_executed += res.executed_count
+        if res.ok {
+            cores_passed += 1
+        }
+        outcomes.push(move res)
+    }
+
+    if cfg.build_staticlib {
+        let widths: Vec<u64> = [26, 15, 7, 10, 9, 7]
+        write_stdout("${format_table_row(["CORE REPO", "VM TESTS", "CHECK", "LINT", "STATICLIB", "OVERALL"], widths)}\n")
+        write_stdout("---------------------------+-----------------+---------+------------+-----------+--------\n")
+        for i in 0..outcomes.len() {
+            let o = outcomes[i]
+            let row = format_table_row(
+                [o.repo.clone(), o.test_status.clone(), o.check_status.clone(), o.lint_status.clone(), o.build_status.clone(), o.overall_status.clone()],
+                widths,
+            )
+            write_stdout("$row\n")
+        }
+    } else {
+        let widths: Vec<u64> = [26, 15, 7, 10, 7]
+        write_stdout("${format_table_row(["CORE REPO", "VM TESTS", "CHECK", "LINT", "OVERALL"], widths)}\n")
+        write_stdout("---------------------------+-----------------+---------+------------+--------\n")
+        for i in 0..outcomes.len() {
+            let o = outcomes[i]
+            let row = format_table_row(
+                [o.repo.clone(), o.test_status.clone(), o.check_status.clone(), o.lint_status.clone(), o.overall_status.clone()],
+                widths,
+            )
+            write_stdout("$row\n")
+        }
+    }
+
+    write_stdout("\n${format_summary_line(cores_passed, specs.len(), total_passed, total_executed)}\n")
+    if cores_passed == specs.len() { 0u8 } else { 1u8 }
+}
+
+/// Entrypoint for the pure Blood 4-core verifier (`caps: [.Env, .Fs, .Process, .Stdio]`).
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        run_verifier()
+    }
+}
+
+test "verifier: core_specs lists all 4 canonical CE-Net Blood cores" {
+    let specs = core_specs()
+    assert specs.len() == 4
+    assert specs[0] == CoreSpec { repo: "ce-net-blood-core", pkg: "ce_net_core" }
+    assert specs[1] == CoreSpec { repo: "ce-net-distributed-host", pkg: "ce_net_distributed_host" }
+    assert specs[2] == CoreSpec { repo: "ce-market-commerce-blood", pkg: "ce_market_commerce" }
+    assert specs[3] == CoreSpec { repo: "browser-blood-core", pkg: "browser_blood_core" }
+}
+
+test "verifier: parse_cli_args handles defaults, flags, help, and errors" {
+    let def = parse_cli_args([], "/dev/root", "blood", "")?
+    assert def.dev_root == "/dev/root"
+    assert def.blood_bin == "blood"
+    assert !def.build_staticlib
+    assert def.out_dir == ""
+    assert def.target == ""
+    assert !def.show_help
+
+    let custom = parse_cli_args(
+        ["--dev-root", "/tmp/ws", "--blood-bin", "/opt/blood", "--build-staticlib", "--target", "aarch64-unknown-linux-gnu"],
+        "/dev/root",
+        "blood",
+        "",
+    )?
+    assert custom.dev_root == "/tmp/ws"
+    assert custom.blood_bin == "/opt/blood"
+    assert custom.build_staticlib
+    assert custom.out_dir == "/tmp/ws/dist/blood-4-cores"
+    assert custom.target == "aarch64-unknown-linux-gnu"
+
+    let help = parse_cli_args(["--help"], "/dev/root", "blood", "")?
+    assert help.show_help
+
+    assert (try parse_cli_args(["--dev-root"], "/dev/root", "blood", "")) == .Err(.MissingValue)
+    assert (try parse_cli_args(["--bogus"], "/dev/root", "blood", "")) == .Err(.UnknownOption)
+}
+
+test "verifier: extract_u64_after, extract_lint_findings, and table formatting" {
+    let test_out = "ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0\n"
+    assert extract_u64_after(test_out, "passed=") == .Some(34)
+    assert extract_u64_after(test_out, "executed=") == .Some(34)
+    assert extract_u64_after(test_out, "missing=") == .None
+
+    assert extract_lint_findings("ok: 0 lint findings\n") == .Some(0)
+    assert extract_lint_findings("warn\nok: 3 lint findings\n") == .Some(3)
+    assert extract_lint_findings("no match here") == .None
+
+    let row = format_table_row(["ce-net-blood-core", "PASS (34/34)", "PASS"], [20, 14, 6])
+    assert row == "ce-net-blood-core    | PASS (34/34)   | PASS  "
+    assert format_summary_line(4, 4, 77, 77) == "SUMMARY: 4/4 cores passed | 77/77 VM tests passed"
+}

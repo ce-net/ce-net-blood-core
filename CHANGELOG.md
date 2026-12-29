@@ -2,6 +2,13 @@
 
 All notable changes to `ce-net-blood-core` (`ce_net_core`) are documented in this file.
 
+## [0.5.0] - 2026-12-29
+
+### Added
+- **`contract.blood` (`ce_net_core.contract`)**: Formal `ce://` Protocol Contract (`ContractError`, `is_loopback_router_leak`, `enforce_native_ce_uri`, `upgrade_router_leak_to_ce`, `CeTransportEnvelope`, `verify_contract_envelope`). Hard-rejects leaked internal loopback router URLs (`127.0.0.1:7780`, `localhost:7780`, `ce://web/127.0.0.1:7780/...`, `ce://web/http/127.0.0.1:7780/...`) and raw `http://`/`https://` URLs, deterministically upgrades router leaks back to pure canonical `ce://<slug>` while preserving clean subpaths, and enforces PQC + capability token + 64-hex content digest envelopes.
+- **`tools/verify-all-4-cores/`**: Pure Blood `v0.0.23` 4-core verifier (`caps: [.Env, .Fs, .Process, .Stdio]`) replacing the untracked bash script so all tooling complies with `src-commit` and zero-shell-script policy.
+- Added comprehensive contract & adversarial tests in `src/tests.blood` (34/34 VM tests passing).
+
 ## [0.4.0] - 2026-12-28
 
 ### Security Hardening (`fb1b5e3`)

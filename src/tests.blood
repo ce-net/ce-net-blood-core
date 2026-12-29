@@ -1739,3 +1739,230 @@ test "security audit: integrity nonce whitespace, router host/port validation, a
     }
     assert (try req_ctrl.validate()) == .Err(.EmptyRequestId)
 }
+
+// =========================================================================
+// ce:// Protocol Contract tests (v0.5.0)
+// =========================================================================
+
+test "contract: is_loopback_router_leak detects loopback variants case-insensitively" {
+    assert ce_net_core.contract.is_loopback_router_leak("http://127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("http://127.0.0.1:7780/app/market")
+    assert ce_net_core.contract.is_loopback_router_leak("http://localhost:7780/ce/trana")
+    assert ce_net_core.contract.is_loopback_router_leak("http://localhost:7780/health")
+    assert ce_net_core.contract.is_loopback_router_leak("https://127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("https://localhost:7780/app/deck")
+    assert ce_net_core.contract.is_loopback_router_leak("http://[::1]:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("ce://web/127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("ce://web/http/127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("ce://web/https/127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("ce://web/http://127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("ce://web/localhost:7780/app/market")
+    assert ce_net_core.contract.is_loopback_router_leak("ce://web/http/localhost:7780/ce/trana")
+    assert ce_net_core.contract.is_loopback_router_leak("127.0.0.1:7780/ce/foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("localhost:7780/ce/foreman")
+
+    // Case-insensitive and whitespace-padded forms
+    assert ce_net_core.contract.is_loopback_router_leak("HTTP://127.0.0.1:7780/CE/Foreman")
+    assert ce_net_core.contract.is_loopback_router_leak("  CE://WEB/HTTP/127.0.0.1:7780/APP/Market  ")
+    assert ce_net_core.contract.is_loopback_router_leak("Http://LocalHost:7780/ce/all-work-status")
+
+    // Valid native ce:// URIs and unrelated hosts/ports must not false-positive
+    assert !ce_net_core.contract.is_loopback_router_leak("ce://foreman")
+    assert !ce_net_core.contract.is_loopback_router_leak("ce://market/listings")
+    assert !ce_net_core.contract.is_loopback_router_leak("ce://cell/state.store/get")
+    assert !ce_net_core.contract.is_loopback_router_leak("ce://web/example.com")
+    assert !ce_net_core.contract.is_loopback_router_leak("https://apps.ce-net.com/foreman")
+    assert !ce_net_core.contract.is_loopback_router_leak("http://example.com/ce/foreman")
+    assert !ce_net_core.contract.is_loopback_router_leak("http://127.0.0.1:8080/ce/foreman")
+    assert !ce_net_core.contract.is_loopback_router_leak("http://127.0.0.1:77800/ce/foreman")
+    assert !ce_net_core.contract.is_loopback_router_leak("")
+}
+
+test "contract: enforce_native_ce_uri rejects loopback leaks, raw HTTP, and invalid URIs" {
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://foreman")) == .Ok("ce://foreman")
+    assert (try ce_net_core.contract.enforce_native_ce_uri("CE://Market/Listings/")) == .Ok("ce://market/Listings")
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://cell/state.store/Get")) == .Ok("ce://cell/state.store/Get")
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://files/Agent-Results/All-Work-Status.html"))
+        == .Ok("ce://files/Agent-Results/All-Work-Status.html")
+
+    // Loopback router leaks fail with LoopbackHttpLeak (never downgraded to RawHttpForbidden or Ok)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("http://127.0.0.1:7780/ce/foreman")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("http://127.0.0.1:7780/app/trana")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("http://localhost:7780/ce/market")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://web/127.0.0.1:7780/ce/foreman")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://web/http/127.0.0.1:7780/ce/foreman")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("127.0.0.1:7780/ce/foreman")) == .Err(.LoopbackHttpLeak)
+
+    // Raw http:// and https:// fail with RawHttpForbidden
+    assert (try ce_net_core.contract.enforce_native_ce_uri("http://example.com")) == .Err(.RawHttpForbidden)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("https://apps.ce-net.com/foreman")) == .Err(.RawHttpForbidden)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("HTTPS://CE-NET.COM/market")) == .Err(.RawHttpForbidden)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("http://127.0.0.1:8080/api")) == .Err(.RawHttpForbidden)
+
+    // Non-ce:// schemes, traversal, query strings, and empty inputs fail with InvalidCeUri
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ftp://example.com/file")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("javascript:alert(1)")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://foreman/../etc/passwd")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://foreman?token=secret")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("ce://")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.enforce_native_ce_uri("")) == .Err(.InvalidCeUri)
+}
+
+test "contract: upgrade_router_leak_to_ce rewrites leaks cleanly and rejects non-ce and adversarial inputs" {
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("127.0.0.1:7780/ce/foreman")) == .Ok("ce://foreman")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/foreman")) == .Ok("ce://foreman")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/foreman/")) == .Ok("ce://foreman")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/all-work-status/Agent-Progress-Index.html"))
+        == .Ok("ce://all-work-status/Agent-Progress-Index.html")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/app/trana/rooms/general"))
+        == .Ok("ce://trana/rooms/general")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://localhost:7780/ce/market/orders/42"))
+        == .Ok("ce://market/orders/42")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("ce://web/127.0.0.1:7780/ce/foreman"))
+        == .Ok("ce://foreman")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("ce://web/127.0.0.1:7780/ce/site/docs/Guide.md"))
+        == .Ok("ce://site/docs/Guide.md")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("ce://web/http/127.0.0.1:7780/ce/cell/state.store/get"))
+        == .Ok("ce://cell/state.store/get")
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("CE://WEB/HTTP/LOCALHOST:7780/CE/Files/Agent-Results/Status.html"))
+        == .Ok("ce://files/Agent-Results/Status.html")
+
+    // Already-native ce:// URI passes through canonicalized
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("CE://Foreman/Overview")) == .Ok("ce://foreman/Overview")
+
+    // Non-ce:// URLs rejected
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("https://example.com/page")) == .Err(.RawHttpForbidden)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://example.com/ce/foreman")) == .Err(.RawHttpForbidden)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("ftp://files.local/a")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("example.com")) == .Err(.InvalidCeUri)
+
+    // Un-upgradable loopback paths, traversal, queries, and nested double-leaks rejected fail-closed
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/health")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/")) == .Err(.LoopbackHttpLeak)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/foreman/../secret")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/foreman?q=1")) == .Err(.InvalidCeUri)
+    assert (try ce_net_core.contract.upgrade_router_leak_to_ce("http://127.0.0.1:7780/ce/web/127.0.0.1:7780/ce/foreman"))
+        == .Err(.LoopbackHttpLeak)
+}
+
+test "contract: verify_contract_envelope enforces URI, PQC, cap token, 64-hex digest, and JSON round-trip" {
+    let valid_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let valid_digest_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+
+    let ok_env = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman/status"
+        pqc_encrypted: true
+        cap_token_id: "cap-ed25519-001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(ok_env)) == .Ok(true)
+
+    // JSON round-trip
+    let encoded = std.json.encode(ok_env)
+    let decoded = try std.json.decode<ce_net_core.contract.CeTransportEnvelope>(encoded)
+    assert decoded == .Ok(ok_env)
+
+    // Uppercase 64-hex digest is valid
+    let upper_env = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://market"
+        pqc_encrypted: true
+        cap_token_id: "cap-002"
+        content_digest_hex: valid_digest_upper
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(upper_env)) == .Ok(true)
+
+    // Loopback leak URI rejected
+    let leak_env = ce_net_core.contract.CeTransportEnvelope {
+        uri: "http://127.0.0.1:7780/ce/foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap-001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(leak_env)) == .Err(.LoopbackHttpLeak)
+
+    // Raw HTTP URI rejected
+    let http_env = ce_net_core.contract.CeTransportEnvelope {
+        uri: "https://apps.ce-net.com/foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap-001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(http_env)) == .Err(.RawHttpForbidden)
+
+    // Invalid ce:// URI rejected
+    let bad_uri_env = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman/../escape"
+        pqc_encrypted: true
+        cap_token_id: "cap-001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(bad_uri_env)) == .Err(.InvalidCeUri)
+
+    // Missing PQC proof rejected
+    let no_pqc = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: false
+        cap_token_id: "cap-001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(no_pqc)) == .Err(.MissingPqcProof)
+
+    // Missing, whitespace, or control-char cap_token_id rejected
+    let empty_cap = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: ""
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(empty_cap)) == .Err(.MissingCapToken)
+
+    let ctrl_cap = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap-001\n"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(ctrl_cap)) == .Err(.MissingCapToken)
+
+    let space_cap = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap 001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(space_cap)) == .Err(.MissingCapToken)
+
+    let nul_cap = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap\u{0000}001"
+        content_digest_hex: valid_digest.clone()
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(nul_cap)) == .Err(.MissingCapToken)
+
+    // Missing, short, or non-hex content_digest_hex rejected
+    let empty_digest = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap-001"
+        content_digest_hex: ""
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(empty_digest)) == .Err(.MissingContentReceipt)
+
+    let short_digest = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap-001"
+        content_digest_hex: "0123456789abcdef"
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(short_digest)) == .Err(.MissingContentReceipt)
+
+    let nonhex_digest = ce_net_core.contract.CeTransportEnvelope {
+        uri: "ce://foreman"
+        pqc_encrypted: true
+        cap_token_id: "cap-001"
+        content_digest_hex: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    }
+    assert (try ce_net_core.contract.verify_contract_envelope(nonhex_digest)) == .Err(.MissingContentReceipt)
+}
